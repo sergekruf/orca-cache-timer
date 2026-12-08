@@ -54,7 +54,7 @@ Orca-плагин: боковая панель «Кэш сессий» — ск�
    orca plugin install https://github.com/sergekruf/orca-cache-timer --json
    ```
 
-   Короткая запись — `orca plugin install sergekruf/orca-cache-timer`, конкретная версия — `sergekruf/orca-cache-timer@v0.2.1`. Первый запуск ничего не ставит, а печатает список доступов (раздел «Доступы» выше) и ту же команду с `--approve <отпечаток>`.
+   Короткая запись — `orca plugin install sergekruf/orca-cache-timer`, конкретная версия — `sergekruf/orca-cache-timer@v0.2.2`. Первый запуск ничего не ставит, а печатает список доступов (раздел «Доступы» выше) и ту же команду с `--approve <отпечаток>`.
 2. Сверить список доступов и выполнить напечатанную команду с `--approve`.
 3. Открыть панель: значок «Кэш сессий» в правой боковой панели или `orca plugin open sergekruf.cache-timer --panel cache-timer`.
 
@@ -85,6 +85,8 @@ DEMO_HTML=/tmp/panel.html orca plugin test . --json   # src/demo.test.ts пиш�
 "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless=new --hide-scrollbars \
   --force-device-scale-factor=2 --window-size=600,650 --screenshot=docs/panel.png file:///tmp/panel.html
 ```
+
+Обложка и скриншоты для страницы в каталоге Orca (`docs/cover.png`, `docs/screenshot-*.png`, поля `cover` и `screenshots` манифеста) собираются на тех же демо-данных: `sh scripts/catalog-images.sh`.
 
 `orca plugin validate`, `check` и `install` на рабочей папке после `npm install` не проходят: в `node_modules` лежат симлинки. Проверять нужно чистый клон или распакованный архив.
 

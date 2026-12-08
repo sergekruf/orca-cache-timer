@@ -2,10 +2,26 @@
   "manifestVersion": 2,
   "id": "cache-timer",
   "name": "Кэш сессий",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Боковая панель: сколько ещё жив кэш промпта у каждой агентной сессии (Claude, Codex, DeepSeek). Читает логи агентов, ничего не меняет.",
   "repository": "https://github.com/sergekruf/orca-cache-timer",
   "license": "MIT",
+  "cover": {
+    "path": "docs/cover.png",
+    "alt": "Панель «Кэш сессий» в Orca: список агентных сессий Claude, Codex и DeepSeek с таймерами до сброса кэша промпта"
+  },
+  "screenshots": [
+    {
+      "path": "docs/screenshot-panel.png",
+      "alt": "Вся панель «Кэш сессий»: тёплые сессии с зелёными таймерами сверху, остывшие ниже, рядом пояснения к состояниям",
+      "caption": "Все сессии Claude, Codex и DeepSeek в одной панели: тёплые сверху, остывшие ниже"
+    },
+    {
+      "path": "docs/screenshot-row.png",
+      "alt": "Три строки сессий крупно: таймер 59:40, почти истёкший 00:40 и «остыл», с подписями про TTL и токены в кэше",
+      "caption": "Строка сессии: таймер до сброса кэша, TTL, токены в кэше и пометка «остыл»"
+    }
+  ],
   "engines": {
     "orca": ">=1.4.259"
   },

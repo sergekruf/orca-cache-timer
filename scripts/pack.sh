@@ -8,7 +8,7 @@ stage="dist/$name"
 rm -rf "$stage" "dist/$name.zip"
 mkdir -p "$stage/src" "$stage/docs"
 cp orca-plugin.json README.md LICENSE "$stage/"
-cp docs/panel.png "$stage/docs/"
+cp docs/*.png "$stage/docs/"
 for file in src/*.ts; do
   case "$file" in *.test.ts | src/fixtures.ts) continue ;; esac
   cp "$file" "$stage/src/"
