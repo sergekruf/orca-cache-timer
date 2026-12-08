@@ -152,3 +152,63 @@ test('без базы Orca показывает предупреждение и 
   )
   await worker.deactivate()
 })
+
+test('одна сессия, отданная host API дважды, показывается один раз строкой чата', async () => {
+  const agent = {
+    terminalId: null,
+    title: null,
+    agent: 'claude',
+    state: 'done' as const,
+    stateStartedAt: 2000,
+    sessionId: chat.nativeId
+  }
+  const mock = mockHost({
+    results: {
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'ws-site',
+            kind: 'worktree',
+            name: 'master',
+            project: 'Сайт',
+            path: '/Users/me/site',
+            branch: 'master',
+            hostId: 'local'
+          }
+        ],
+        truncated: false
+      },
+      // Тот же id сессии агента дважды, плюс терминальный агент, тоже дважды.
+      'agents.list': {
+        agents: [
+          agent,
+          agent,
+          { ...agent, agent: 'codex', sessionId: 'native-codex-9', title: 'codex в терминале' },
+          { ...agent, agent: 'codex', sessionId: 'native-codex-9', title: null }
+        ]
+      }
+    }
+  })
+  const reads: string[] = []
+  main.setDeps({
+    now: () => 1,
+    readSessions: async () => [chat],
+    logs: {
+      read: (kind, id) => {
+        reads.push(`${kind}:${id}`)
+        return info()
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host: mock })
+  const snapshot = await worker.request('sessions.list')
+  assert.deepEqual(
+    snapshot.rows.map((row) => [row.id, row.title]),
+    [
+      [chat.sessionId, 'Каталог товаров'],
+      ['native-codex-9', 'codex в терминале']
+    ]
+  )
+  assert.deepEqual(reads, ['claude:native-claude-1', 'codex:native-codex-9'])
+  await worker.deactivate()
+})

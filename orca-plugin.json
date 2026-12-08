@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "cache-timer",
   "name": "Кэш сессий",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Боковая панель: сколько ещё жив кэш промпта у каждой агентной сессии (Claude, Codex, DeepSeek). Читает логи агентов, ничего не меняет.",
   "repository": "https://github.com/sergekruf/orca-cache-timer",
   "license": "MIT",

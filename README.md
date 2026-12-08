@@ -54,7 +54,7 @@ Orca-плагин: боковая панель «Кэш сессий» — ск�
    orca plugin install https://github.com/sergekruf/orca-cache-timer --json
    ```
 
-   Короткая запись — `orca plugin install sergekruf/orca-cache-timer`, конкретная версия — `sergekruf/orca-cache-timer@v0.2.0`. Первый запуск ничего не ставит, а печатает список доступов (раздел «Доступы» выше) и ту же команду с `--approve <отпечаток>`.
+   Короткая запись — `orca plugin install sergekruf/orca-cache-timer`, конкретная версия — `sergekruf/orca-cache-timer@v0.2.1`. Первый запуск ничего не ставит, а печатает список доступов (раздел «Доступы» выше) и ту же команду с `--approve <отпечаток>`.
 2. Сверить список доступов и выполнить напечатанную команду с `--approve`.
 3. Открыть панель: значок «Кэш сессий» в правой боковой панели или `orca plugin open sergekruf.cache-timer --panel cache-timer`.
 

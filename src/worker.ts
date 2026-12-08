@@ -141,12 +141,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     const rows: { row: SessionRow; sortAt: number }[] = []
-    const claimed = new Set<HostAgent>()
+    // Id, по которым строка уже есть: id чата, id сессии агента, id терминала.
+    const seen = new Set<string>()
     for (const chat of chats) {
+      // Host API может отдать одну сессию несколькими агентами: все они — этот чат.
       const agent = hostAgents.find(
         (a) => a.sessionId && (a.sessionId === chat.sessionId || a.sessionId === chat.nativeId)
       )
-      if (agent) claimed.add(agent)
+      seen.add(chat.sessionId)
+      if (chat.nativeId) seen.add(chat.nativeId)
       const info: CacheInfo = chat.nativeId
         ? logs.read(chat.agent, chat.nativeId, chat.home, startedAt)
         : {
@@ -180,9 +183,9 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     // Агенты, которых нет в базе чатов (запущены в терминале).
     for (const agent of hostAgents) {
-      if (claimed.has(agent)) continue
       const id = agent.sessionId ?? agent.terminalId
-      if (!id || rows.some((r) => r.row.id === id)) continue
+      if (!id || seen.has(id)) continue
+      seen.add(id)
       const kind = agent.agent ?? 'unknown'
       const info: CacheInfo = agent.sessionId
         ? logs.read(kind, agent.sessionId, null, startedAt)
