@@ -1,0 +1,42 @@
+{
+  "manifestVersion": 2,
+  "id": "cache-timer",
+  "name": "Кэш сессий",
+  "version": "0.2.0",
+  "description": "Боковая панель: сколько ещё жив кэш промпта у каждой агентной сессии (Claude, Codex, DeepSeek). Читает логи агентов, ничего не меняет.",
+  "repository": "https://github.com/sergekruf/orca-cache-timer",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "cache-timer",
+        "title": "Кэш сессий",
+        "icon": "gauge",
+        "entry": "src/panel.ts",
+        "ui": "html"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    }
+  ]
+}
