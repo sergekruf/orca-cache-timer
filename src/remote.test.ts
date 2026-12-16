@@ -3,39 +3,72 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { assert, test } from 'orca/testing'
-import { cliAgents, sessionsFrom, sshArgsFor, targetsFrom } from './remote'
+import { cliAgents, environmentFor, readRemote, sessionsFrom, type Exec } from './remote'
 import { REMOTE_SCRIPT } from './remote-script'
+import { parseAddress, parseSettings, sshArgs } from './ssh-settings'
 
-const sshTarget = {
-  id: 'ssh-1',
-  label: 'Демо-сервер - 203.0.113.15',
-  configHost: '203.0.113.15',
-  host: '203.0.113.15',
-  port: 22,
-  username: 'demo',
-  identityFile: '/Users/me/.ssh/id_ed25519',
-  orcadFence: { environmentId: 'env-1' }
-}
+const BAD = [
+  '', ' ', '-oProxyCommand=touch /tmp/x', '-x', '--', '-l@example.com', 'demo@-oProxyCommand=x', 'demo@', '@example.com',
+  'example.com -p 22', 'example.com\n-x', 'example.com\n', 'a@b@c', 'example.com;id', '$(id)', '`id`', 'example.com:0',
+  'example.com:70000', 'example.com:-1', 'ssh://example.com', null, 22, ['example.com']
+]
 
-test('SSH-цели окружений Orca: адрес, пользователь, ключ, без вопросов', () => {
-  assert.deepEqual(sshArgsFor(sshTarget), [
+test('адрес сервера: принимается обычный, а похожий на параметр ssh отклоняется', () => {
+  assert.deepEqual(parseAddress('example.com'), { user: null, host: 'example.com', port: null })
+  assert.deepEqual(parseAddress('demo@203.0.113.15:2222'), { user: 'demo', host: '203.0.113.15', port: 2222 })
+  assert.deepEqual(parseAddress('my_server-1'), { user: null, host: 'my_server-1', port: null })
+  for (const bad of BAD) assert.equal(parseAddress(bad), null, `должен быть отклонён: ${JSON.stringify(bad)}`)
+  assert.deepEqual(sshArgs({ user: 'demo', host: 'example.com', port: 2222 }), [
     '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-o', 'ServerAliveInterval=5',
-    '-l', 'demo', '-i', '/Users/me/.ssh/id_ed25519', '203.0.113.15'
+    '-p', '2222', '-l', 'demo', '--', 'example.com'
   ])
-  assert.deepEqual(sshArgsFor({ host: 'srv', port: 2222 })?.slice(-3), ['-p', '2222', 'srv'])
-  // Значения, похожие на опции ssh, отбрасываются.
-  assert.equal(sshArgsFor({ host: '-oProxyCommand=touch /tmp/x' }), null)
-  assert.equal(sshArgsFor({ host: 'srv', username: '-x' })?.includes('-l'), false)
+})
 
-  const targets = targetsFrom(
-    [sshTarget, { ...sshTarget, id: 'ssh-2', orcadFence: undefined }],
-    { environments: [{ id: 'env-1', name: 'Демо-сервер - 203.0.113.15' }] }
-  )
-  assert.deepEqual(
-    targets.map((t) => [t.environmentId, t.name, t.host]),
-    [['env-1', 'Демо-сервер - 203.0.113.15', '203.0.113.15']]
-  )
-  assert.deepEqual(targetsFrom(null, null), [])
+test('настройка из хранилища: по умолчанию выключено, негодные адреса отброшены', () => {
+  const off = { enabled: false, hosts: [] }
+  for (const value of [null, undefined, 'x', 1, {}, { enabled: true }, { enabled: true, hosts: BAD }]) {
+    assert.deepEqual(parseSettings(value), off)
+  }
+  assert.deepEqual(parseSettings({ hosts: ['example.com'] }), { enabled: false, hosts: ['example.com'] })
+  assert.deepEqual(parseSettings({ enabled: 'yes', hosts: ['example.com'] }), { enabled: false, hosts: ['example.com'] })
+  assert.deepEqual(parseSettings({ enabled: true, hosts: ['-x', 'example.com', 'example.com'] }), {
+    enabled: true,
+    hosts: ['example.com']
+  })
+})
+
+test('негодный адрес не доходит ни до одной программы', async () => {
+  const calls: string[] = []
+  const exec: Exec = async (file) => {
+    calls.push(file)
+    return '{}'
+  }
+  const result = await readRemote('-oProxyCommand=touch /tmp/x', undefined, exec)
+  assert.match(result.warning ?? '', /не годится/)
+  assert.deepEqual(calls, [])
+})
+
+test('сервер без окружения Orca и ошибка ssh: сессии видны, ошибка названа', async () => {
+  const session = { sessionId: 's1', nativeId: null, agent: 'claude', title: 'Чат', workspaceId: 'p::/srv/shop' }
+  const alone: Exec = async (file) => {
+    if (file === '/usr/bin/ssh') return JSON.stringify({ sessions: [session] })
+    throw new Error('нет CLI')
+  }
+  const found = await readRemote('example.com', undefined, alone)
+  assert.deepEqual([found.environmentId, found.warning, found.sessions[0]?.workspace], [null, null, 'shop'])
+  const refused = await readRemote('example.com', undefined, async () => {
+    throw new Error('Permission denied')
+  })
+  assert.deepEqual(refused.sessions, [])
+  assert.match(refused.warning ?? '', /example\.com.*Permission denied/)
+})
+
+test('окружение Orca находится по адресу в названии, похожий адрес не подходит', () => {
+  const list = { result: { environments: [{ id: 'env-15', name: 'Демо - 203.0.113.15' }, { id: 'env-1', name: 'Другой - 203.0.113.1' }] } }
+  assert.equal(environmentFor(list, '203.0.113.1'), 'env-1')
+  assert.equal(environmentFor(list, '203.0.113.15'), 'env-15')
+  assert.equal(environmentFor(list, '203.0.113'), null)
+  assert.equal(environmentFor(null, 'example.com'), null)
 })
 
 const usage = (read: number, created: number) => ({

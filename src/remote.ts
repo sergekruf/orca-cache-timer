@@ -1,27 +1,16 @@
 // Сессии на удалённых серверах Orca («окружениях», подключённых по SSH).
 //
 // Их чаты живут в базе Orca на сервере, а логи агентов лежат там же, поэтому локальная база
-// и локальные логи их не видят. Воркер берёт из профиля Orca SSH-цель каждого окружения,
-// одним вызовом `ssh <хост> python3 -` читает базу и хвосты логов (только чтение), а названия
-// проекта, пространства и статус агента — из официального `orca agent list --environment`.
+// и локальные логи их не видят. Воркер читает только серверы, которые пользователь сам вписал
+// в панели, и только пока опрос включён (src/ssh-settings.ts): одним вызовом
+// `ssh <адрес> python3 -` — базу и хвосты логов (только чтение), а названия проекта,
+// пространства и статус агента — из официального `orca agent list --environment`.
 import { execFile } from 'node:child_process'
-import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { infoFromLines, unknownInfo, type CacheInfo } from './logs'
-import { defaultOrcaDbPath } from './orcadb'
 import type { AgentState } from './protocol'
 import { REMOTE_SCRIPT } from './remote-script'
-
-export type RemoteTarget = {
-  /** Id окружения Orca: хост сессий в host API — `runtime:<id>`. */
-  environmentId: string
-  /** Название окружения, как в Orca: «Демо-сервер - 203.0.113.15». */
-  name: string
-  /** Адрес сервера для подписи строки. */
-  host: string
-  /** Аргументы ssh: опции и адрес, без команды. */
-  sshArgs: string[]
-}
+import { parseAddress, sshArgs } from './ssh-settings'
 
 export type RemoteSession = {
   sessionId: string
@@ -37,7 +26,19 @@ export type RemoteSession = {
   info: CacheInfo
 }
 
-export type RemoteResult = { sessions: RemoteSession[]; warning: string | null }
+export type RemoteResult = {
+  /** Id окружения Orca на этом сервере: хост сессий в host API — `runtime:<id>`. */
+  environmentId: string | null
+  sessions: RemoteSession[]
+  warning: string | null
+}
+
+/** Запуск программы без shell; в тестах подменяется. */
+export type Exec = (
+  file: string,
+  args: string[],
+  options: { timeout: number; input?: string; signal?: AbortSignal }
+) => Promise<string>
 
 type Json = Record<string, unknown>
 const obj = (value: unknown): Json | null =>
@@ -45,99 +46,19 @@ const obj = (value: unknown): Json | null =>
 const text = (value: unknown): string | null => (typeof value === 'string' && value ? value : null)
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 
-// Значение, которое попадёт в командную строку ssh, не должно выглядеть как опция.
-const safe = (value: string | null): string | null =>
-  value && !value.startsWith('-') && !/[\s\0]/.test(value) ? value : null
-
-/** Аргументы ssh для SSH-цели Orca; null, если адреса нет. Без вопросов: BatchMode. */
-export function sshArgsFor(target: Json): string[] | null {
-  const host = safe(text(target.configHost)) ?? safe(text(target.host))
-  if (!host) return null
-  const args = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-o', 'ServerAliveInterval=5']
-  const port = typeof target.port === 'number' ? target.port : null
-  if (port && port !== 22) args.push('-p', String(port))
-  const user = safe(text(target.username))
-  if (user) args.push('-l', user)
-  const identity = text(target.identityFile)
-  if (identity && path.isAbsolute(identity)) args.push('-i', identity)
-  args.push(host)
-  return args
-}
-
-/**
- * Окружения Orca с SSH-целью: из профиля Orca (`sshTargets`, где у цели записан id окружения)
- * и списка окружений (`orca-environments.json`) для названий.
- */
-export function targetsFrom(sshTargets: unknown, environments: unknown): RemoteTarget[] {
-  const names = new Map<string, string>()
-  for (const env of (obj(environments)?.environments as unknown[]) ?? []) {
-    const id = text(obj(env)?.id)
-    const name = text(obj(env)?.name)
-    if (id && name) names.set(id, name)
-  }
-  const targets: RemoteTarget[] = []
-  for (const raw of Array.isArray(sshTargets) ? sshTargets : []) {
-    const target = obj(raw)
-    const environmentId = text(obj(target?.orcadFence)?.environmentId)
-    if (!target || !environmentId) continue
-    const sshArgs = sshArgsFor(target)
-    if (!sshArgs) continue
-    targets.push({
-      environmentId,
-      name: names.get(environmentId) ?? text(target.label) ?? environmentId,
-      host: text(target.host) ?? text(target.configHost) ?? environmentId,
-      sshArgs
-    })
-  }
-  return targets
-}
-
-async function readProfileDomain(file: string, domain: string): Promise<unknown> {
-  const sql = `select payload from profile_state_documents where domain = '${domain}'`
-  let payload: string | null = null
-  try {
-    const name = 'node:sqlite'
-    const sqlite = (await import(name)) as {
-      DatabaseSync: new (
-        file: string,
-        options: { readOnly: boolean }
-      ) => { prepare(sql: string): { get(): Record<string, unknown> | undefined }; close(): void }
-    }
-    const db = new sqlite.DatabaseSync(file, { readOnly: true })
-    try {
-      payload = text(db.prepare(sql).get()?.payload)
-    } finally {
-      db.close()
-    }
-  } catch {
-    payload = await run('/usr/bin/sqlite3', ['-readonly', file, sql], 5000).then((out) => out.trim() || null)
-  }
-  return payload ? JSON.parse(payload) : null
-}
-
-/** Удалённые окружения этой Orca; пустой список, если их нет. */
-export async function readRemoteTargets(dbFile = defaultOrcaDbPath()): Promise<RemoteTarget[]> {
-  const data = path.dirname(dbFile)
-  const profile = path.join(data, 'profiles', 'local-default', 'profile-state.db')
-  const envFile = path.join(data, 'orca-environments.json')
-  if (!fs.existsSync(profile) || !fs.existsSync(envFile)) return []
-  const environments = JSON.parse(fs.readFileSync(envFile, 'utf8')) as unknown
-  if (!((obj(environments)?.environments as unknown[]) ?? []).length) return []
-  return targetsFrom(await readProfileDomain(profile, 'sshTargets'), environments)
-}
-
-function run(file: string, args: string[], timeout: number, input?: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = execFile(file, args, { timeout, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+const run: Exec = (file, args, { timeout, input, signal }) =>
+  new Promise((resolve, reject) => {
+    const child = execFile(file, args, { timeout, signal, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (error) {
         const detail = String(stderr || '').trim().split('\n').pop()
         return reject(new Error(detail || error.message))
       }
       resolve(String(stdout))
     })
+    // Процесс мог закончиться раньше, чем прочитал скрипт: причину скажет код выхода.
+    child.stdin?.on('error', () => {})
     if (input !== undefined) child.stdin?.end(input)
   })
-}
 
 const ORCA_CLI = [
   process.env.ORCA_CLI_COMMAND,
@@ -172,17 +93,44 @@ export function cliAgents(output: unknown): Map<string, CliAgent> {
   return agents
 }
 
-async function listAgents(environmentId: string): Promise<Map<string, CliAgent>> {
+/**
+ * Окружение Orca на этом сервере — то, в названии которого есть его адрес («Демо — 203.0.113.15»).
+ * Нужно только для названий и статусов; null — не нашлось.
+ */
+export function environmentFor(output: unknown, host: string): string | null {
+  const exact = new RegExp(`(^|[^\\w.-])${host.replace(/[.]/g, '\\.')}($|[^\\w.-])`, 'i')
+  for (const raw of (obj(obj(output)?.result)?.environments as unknown[]) ?? []) {
+    const id = text(obj(raw)?.id)
+    if (id && exact.test(text(obj(raw)?.name) ?? '')) return id
+  }
+  return null
+}
+
+async function orcaJson(exec: Exec, args: string[], signal?: AbortSignal): Promise<unknown> {
   let last: unknown = null
   for (const cli of ORCA_CLI) {
+    if (signal?.aborted) break
     try {
-      const out = await run(cli, ['agent', 'list', '--environment', environmentId, '--json'], 15_000)
-      return cliAgents(JSON.parse(out))
+      return JSON.parse(await exec(cli, [...args, '--json'], { timeout: 15_000, signal }))
     } catch (error) {
       last = error
     }
   }
   throw last instanceof Error ? last : new Error('orca CLI не найден')
+}
+
+type Names = { environmentId: string | null; agents: Map<string, CliAgent> }
+
+/** Названия и статусы с сервера через Orca; без них сессии видны, но с именами папок. */
+async function readNames(exec: Exec, host: string, signal?: AbortSignal): Promise<Names> {
+  let environmentId: string | null = null
+  try {
+    environmentId = environmentFor(await orcaJson(exec, ['environment', 'list'], signal), host)
+    if (!environmentId) return { environmentId, agents: new Map() }
+    return { environmentId, agents: cliAgents(await orcaJson(exec, ['agent', 'list', '--environment', environmentId], signal)) }
+  } catch {
+    return { environmentId, agents: new Map() }
+  }
 }
 
 /** Ответ удалённого скрипта → сессии с разобранным кэшем. */
@@ -219,16 +167,23 @@ export function sessionsFrom(output: unknown, agents: Map<string, CliAgent>): Re
   return sessions
 }
 
-/** Сессии одного удалённого окружения. Не бросает: ошибка уходит в `warning`. */
-export async function readRemote(target: RemoteTarget): Promise<RemoteResult> {
-  const [agents, script] = await Promise.allSettled([
-    listAgents(target.environmentId),
-    run('/usr/bin/ssh', [...target.sshArgs, 'python3', '-'], 30_000, REMOTE_SCRIPT)
+/**
+ * Сессии одного сервера из настройки. Не бросает: ошибка уходит в `warning`. Негодный адрес
+ * до ssh не доходит. `signal` обрывает запущенный ssh, когда опрос выключили.
+ */
+export async function readRemote(address: string, signal?: AbortSignal, exec: Exec = run): Promise<RemoteResult> {
+  const target = parseAddress(address)
+  if (!target) return { environmentId: null, sessions: [], warning: `Адрес «${address}» не годится для SSH` }
+  const [{ environmentId, agents }, script] = await Promise.all([
+    readNames(exec, target.host, signal),
+    exec('/usr/bin/ssh', [...sshArgs(target), 'python3', '-'], { timeout: 30_000, input: REMOTE_SCRIPT, signal }).then(
+      (out) => ({ out }),
+      (error: unknown) => ({ error })
+    )
   ])
-  const names = agents.status === 'fulfilled' ? agents.value : new Map<string, CliAgent>()
-  if (script.status === 'rejected') {
+  if ('error' in script) {
     // Без SSH остаются названия и статусы из Orca, но не кэш.
-    const sessions: RemoteSession[] = [...names].map(([sessionId, cli]) => ({
+    const sessions: RemoteSession[] = [...agents].map(([sessionId, cli]) => ({
       sessionId,
       nativeId: null,
       agent: cli.agent ?? 'unknown',
@@ -241,13 +196,14 @@ export async function readRemote(target: RemoteTarget): Promise<RemoteResult> {
       info: unknownInfo('лог на сервере не прочитан')
     }))
     return {
+      environmentId,
       sessions,
-      warning: `Сервер «${target.name}»: логи по SSH не прочитаны (${message(script.reason)})`
+      warning: `Сервер «${target.host}»: логи по SSH не прочитаны (${message(script.error)})`
     }
   }
   try {
-    return { sessions: sessionsFrom(JSON.parse(script.value), names), warning: null }
+    return { environmentId, sessions: sessionsFrom(JSON.parse(script.out), agents), warning: null }
   } catch (error) {
-    return { sessions: [], warning: `Сервер «${target.name}»: ${message(error)}` }
+    return { environmentId, sessions: [], warning: `Сервер «${target.host}»: ${message(error)}` }
   }
 }

@@ -1,5 +1,6 @@
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { CacheInfo } from './logs'
+import type { Exec } from './remote'
 import * as main from './worker'
 
 const info = (patch: Partial<CacheInfo> = {}): CacheInfo => ({
@@ -76,7 +77,7 @@ function host(extra: { id: string; path: string }[] = []) {
 test('связывает чаты Orca с логами и сортирует по свежести ответа', async () => {
   let clock = 100_000
   const reads: string[] = []
-  main.setDeps({ readTargets: async () => [],
+  main.setDeps({
     now: () => clock,
     readSessions: async () => [
       chat,
@@ -118,7 +119,7 @@ test('связывает чаты Orca с логами и сортирует п�
 
 test('событие статуса обновляет строку чата и будит панель', async () => {
   let clock = 100_000
-  main.setDeps({ readTargets: async () => [], now: () => clock, readSessions: async () => [chat], logs: { read: () => info() } })
+  main.setDeps({ now: () => clock, readSessions: async () => [chat], logs: { read: () => info() } })
   const worker = await mountWorker(main, { host: host() })
   await worker.request('sessions.list')
   await worker.emit('agent.status.changed', {
@@ -145,7 +146,6 @@ test('событие статуса обновляет строку чата и 
 
 test('открывает рабочее пространство сессии и её терминал', async () => {
   main.setDeps({
-    readTargets: async () => [],
     now: () => 1,
     readSessions: async () => [chat],
     logs: { read: () => info() },
@@ -170,7 +170,7 @@ test('открывает рабочее пространство сессии и
 })
 
 test('без базы Orca показывает предупреждение и агентов из host API', async () => {
-  main.setDeps({ readTargets: async () => [],
+  main.setDeps({
     now: () => 1,
     readSessions: async () => {
       throw new Error('файл занят')
@@ -226,7 +226,7 @@ test('одна сессия, отданная host API дважды, показ�
     }
   })
   const reads: string[] = []
-  main.setDeps({ readTargets: async () => [],
+  main.setDeps({
     now: () => 1,
     readSessions: async () => [chat],
     logs: {
@@ -249,64 +249,162 @@ test('одна сессия, отданная host API дважды, показ�
   await worker.deactivate()
 })
 
-test('сессии удалённого сервера Orca идут отдельными строками с адресом сервера', async () => {
-  let clock = 100_000
-  const fetched: string[] = []
-  const target = {
-    environmentId: 'env-1',
-    name: 'Демо-сервер - 203.0.113.15',
-    host: '203.0.113.15',
-    sshArgs: ['203.0.113.15']
+/** Вместо программ: записывает запуски ssh и отвечает, как сервер с одной сессией. */
+function sshStub() {
+  const ssh: string[][] = []
+  const signals: (AbortSignal | undefined)[] = []
+  const others: string[] = []
+  const exec: Exec = async (file, args, options) => {
+    if (file === '/usr/bin/ssh') {
+      ssh.push(args)
+      signals.push(options.signal)
+      return JSON.stringify({
+        sessions: [
+          {
+            sessionId: 'remote-chat-1', nativeId: 'remote-native-1', agent: 'claude', title: 'Разбор отзывов',
+            workspaceId: 'proj::/home/demo/agents', updatedAt: 200_000, turn: 'settled', lines: null, note: null
+          }
+        ]
+      })
+    }
+    others.push(args.join(' '))
+    return JSON.stringify({
+      result: {
+        environments: [{ id: 'env-1', name: 'Демо-сервер - example.com' }],
+        agents: [{ orcaSessionId: 'remote-chat-1', repo: 'Демо-сервер', workspace: 'Демо-сервер', state: 'done' }]
+      }
+    })
   }
+  return { ssh, signals, others, exec, hosts: () => ssh.map((args) => args[args.indexOf('--') + 1]) }
+}
+const settle = () => new Promise((resolve) => setTimeout(resolve, 5))
+
+test('без настройки ssh не запускается ни разу, вписанный сервер без включения — тоже', async () => {
+  let clock = 100_000
+  const stub = sshStub()
+  main.setDeps({ now: () => clock, readSessions: async () => [chat], logs: { read: () => info() }, exec: stub.exec })
+  const worker = await mountWorker(main, { host: host() })
+  const poll = async () => {
+    for (let i = 0; i < 3; i++) {
+      clock += 60_000
+      await worker.request('sessions.list')
+      await settle()
+    }
+  }
+  await poll()
+  assert.deepEqual((await worker.request('sessions.list')).ssh, { enabled: false, hosts: [] })
+  // Включить пустой список нельзя.
+  assert.deepEqual((await worker.request('ssh.change', { action: 'enable' })).ssh, { enabled: false, hosts: [] })
+  await poll()
+  // Адрес вписан, но опрос не включён.
+  const added = await worker.request('ssh.change', { action: 'add', host: ' demo@example.com ' })
+  assert.deepEqual(added, { ssh: { enabled: false, hosts: ['demo@example.com'] } })
+  await poll()
+  assert.deepEqual(stub.ssh, [])
+  assert.deepEqual(stub.others, [])
+  await worker.deactivate()
+})
+
+test('с включённой настройкой ssh идёт только на вписанные серверы, не чаще раза в 30 секунд', async () => {
+  let clock = 100_000
+  const stub = sshStub()
+  main.setDeps({ now: () => clock, readSessions: async () => [chat], logs: { read: () => info() }, exec: stub.exec })
+  const worker = await mountWorker(main, { host: host() })
+  await worker.request('ssh.change', { action: 'add', host: 'demo@example.com' })
+  await worker.request('ssh.change', { action: 'enable' })
+  // Сервер читается в фоне; когда он ответил, воркер будит панель и пересобирает снимок.
+  await worker.request('sessions.list')
+  await settle()
+  assert.ok(worker.posts.some((post) => post.event === 'sessions.stale'))
+  const next = await worker.request('sessions.list')
+  const row = next.rows.find((r) => r.id === 'remote-chat-1')
+  assert.deepEqual(
+    row && [row.title, row.project, row.host, row.state, row.workspaceId],
+    ['Разбор отзывов', 'Демо-сервер', 'example.com', 'done', null]
+  )
+  assert.equal(next.rows[0].id, 'remote-chat-1')
+  assert.deepEqual(next.ssh, { enabled: true, hosts: ['demo@example.com'] })
+
+  clock += 11_000
+  await worker.request('sessions.list')
+  await settle()
+  assert.deepEqual(stub.hosts(), ['example.com'])
+  clock += 30_000
+  await worker.request('sessions.list')
+  await settle()
+  assert.deepEqual(stub.hosts(), ['example.com', 'example.com'])
+  assert.deepEqual(stub.ssh[0].slice(-6), ['-l', 'demo', '--', 'example.com', 'python3', '-'])
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('выключение и удаление сервера останавливают опрос и обрывают запущенный ssh', async () => {
+  let clock = 100_000
+  const stub = sshStub()
+  let hang = false
   main.setDeps({
     now: () => clock,
     readSessions: async () => [chat],
     logs: { read: () => info() },
-    readTargets: async () => [target],
-    readRemote: async (t) => {
-      fetched.push(t.environmentId)
-      return {
-        warning: null,
-        sessions: [
-          {
-            sessionId: 'remote-chat-1',
-            nativeId: 'remote-native-1',
-            agent: 'claude',
-            title: 'Разбор отзывов',
-            project: 'Демо-сервер',
-            workspace: 'Демо-сервер',
-            folder: '/home/demo/agents',
-            state: 'done',
-            updatedAt: 10,
-            info: info({ lastAt: 5000 })
-          }
-        ]
-      }
+    exec: async (file, args, options) => {
+      const out = await stub.exec(file, args, options)
+      if (!hang || file !== '/usr/bin/ssh') return out
+      return new Promise<string>((_, reject) => options.signal?.addEventListener('abort', () => reject(new Error('aborted'))))
     }
   })
-  const mock = host()
-  const worker = await mountWorker(main, { host: mock })
-  // Сервер читается в фоне; когда он ответил, воркер будит панель и пересобирает снимок.
-  await worker.request('sessions.list')
-  await new Promise((resolve) => setTimeout(resolve, 0))
-  assert.ok(worker.posts.some((post) => post.event === 'sessions.stale'))
+  const worker = await mountWorker(main, { host: host() })
+  const poll = async () => {
+    clock += 60_000
+    await worker.request('sessions.list')
+    await settle()
+    return worker.request('sessions.list')
+  }
+  await worker.request('ssh.change', { action: 'add', host: 'example.com' })
+  await worker.request('ssh.change', { action: 'add', host: 'example.org' })
+  await worker.request('ssh.change', { action: 'enable' })
+  await poll()
+  assert.deepEqual(stub.hosts(), ['example.com', 'example.org'])
 
-  const next = await worker.request('sessions.list')
-  const remoteRow = next.rows.find((row) => row.id === 'remote-chat-1')
-  assert.deepEqual(
-    remoteRow && [remoteRow.title, remoteRow.project, remoteRow.host, remoteRow.state, remoteRow.cache, remoteRow.workspaceId],
-    ['Разбор отзывов', 'Демо-сервер', '203.0.113.15', 'done', 'exact', null]
-  )
-  assert.equal(next.rows[0].id, 'remote-chat-1')
+  await worker.request('ssh.change', { action: 'remove', host: 'example.org' })
+  await poll()
+  assert.deepEqual(stub.hosts(), ['example.com', 'example.org', 'example.com'])
 
-  // SSH не чаще раза в 30 секунд.
-  clock += 11_000
+  hang = true
+  await poll()
+  assert.equal(stub.signals.at(-1)?.aborted, false)
+  const off = await worker.request('ssh.change', { action: 'disable' })
+  assert.deepEqual(off.ssh, { enabled: false, hosts: ['example.com'] })
+  assert.equal(stub.signals.at(-1)?.aborted, true)
+  const runs = stub.ssh.length
+  const others = stub.others.length
+  await poll()
+  const last = await poll()
+  assert.equal(stub.ssh.length, runs)
+  assert.equal(stub.others.length, others)
+  assert.equal(last.rows.some((r) => r.host), false)
+  assert.deepEqual(last.warnings, [])
+
+  // Удалён последний сервер — опрос выключен, и новый адрес сам его не запустит.
+  await worker.request('ssh.change', { action: 'enable' })
+  await worker.request('ssh.change', { action: 'remove', host: 'example.com' })
+  const again = await worker.request('ssh.change', { action: 'add', host: 'example.net' })
+  assert.deepEqual(again.ssh, { enabled: false, hosts: ['example.net'] })
+  await worker.deactivate()
+})
+
+test('плохой адрес отклоняется с причиной и в ssh не попадает', async () => {
+  const stub = sshStub()
+  main.setDeps({ now: () => 1, readSessions: async () => [chat], logs: { read: () => info() }, exec: stub.exec })
+  const worker = await mountWorker(main, { host: host() })
+  for (const bad of ['-oProxyCommand=touch /tmp/x', '-x', 'demo@-x', 'example.com -p 22', 'example.com;id']) {
+    const answer = await worker.request('ssh.change', { action: 'add', host: bad })
+    assert.match(answer.reason ?? '', /Адрес не подходит/)
+    assert.deepEqual(answer.ssh.hosts, [])
+  }
+  await worker.request('ssh.change', { action: 'enable' })
   await worker.request('sessions.list')
-  assert.deepEqual(fetched, ['env-1'])
-  clock += 30_000
-  await worker.request('sessions.list')
-  assert.deepEqual(fetched, ['env-1', 'env-1'])
-  assert.deepEqual(worker.refusals, [])
+  await settle()
+  assert.deepEqual(stub.ssh, [])
   await worker.deactivate()
 })
 
@@ -334,7 +432,6 @@ test('чат бота (папка ~/.orca/bots) открывается чере�
   const opened: string[] = []
   let refuse: string | null = null
   main.setDeps({
-    readTargets: async () => [],
     now: () => 1,
     readSessions: async () => [botChat, { ...chat, workspaceId: 'folder:grp' }],
     logs: { read: () => info() },
@@ -398,7 +495,6 @@ test('не прочитано: отметка Orca на свежем чате, �
   let clock = 100_000
   const cli: string[] = []
   main.setDeps({
-    readTargets: async () => [],
     now: () => clock,
     readSessions: async () => [older, newer, botChat],
     logs: { read: (_agent, id) => info({ lastAt: lastAt[id] }) },
@@ -475,7 +571,6 @@ test('пометки из хранилища переживают перезап
   })
   const other = { ...chat, sessionId: 'dddddddd-0000-0000-0000-00000000000d', nativeId: 'n-d' }
   main.setDeps({
-    readTargets: async () => [],
     now: () => 10,
     readSessions: async () => [chat, other],
     logs: { read: () => info({ lastAt: 1 }) },
@@ -507,7 +602,6 @@ test('открытый сейчас чат: вкладка из профиля O
   }
   let view: string | null = 'terminal'
   main.setDeps({
-    readTargets: async () => [],
     now: () => clock,
     readSessions: async () => [chat],
     logs: { read: () => info() },
@@ -565,7 +659,6 @@ test('клик по чату: открыт только тот, что на эк
     }
   })
   main.setDeps({
-    readTargets: async () => [],
     now: () => 100_000,
     readSessions: async () => [first, second, other],
     logs: { read: () => info() },

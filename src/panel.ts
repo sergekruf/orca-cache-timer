@@ -2,7 +2,7 @@
 // Таймер тикает здесь раз в секунду, а логи читает воркер: его панель спрашивает не чаще
 // раза в 12 секунд.
 import './protocol'
-import type { CurrentChat, SessionRow, SessionsSnapshot } from './protocol'
+import type { CurrentChat, SessionRow, SessionsSnapshot, SshChange } from './protocol'
 import { BRANDS, type Brand } from './format'
 import {
   botTick,
@@ -76,7 +76,15 @@ function draw(): void {
   drawn = layoutKey(now)
   drawnBrands = state.snapshot ? brandsHtml(state.snapshot, now, state.brand ?? null) : ''
   drawnPill = ''
+  // Пока пользователь набирает адрес сервера, перерисовка не должна сбивать поле.
+  const typing = document.activeElement instanceof HTMLInputElement ? document.activeElement : null
+  const caret = typing && ([typing.selectionStart, typing.selectionEnd] as const)
   root.innerHTML = panelHtml(state, now)
+  if (caret) {
+    const field = root.querySelector<HTMLInputElement>('#ssh-host')
+    field?.focus({ preventScroll: true })
+    field?.setSelectionRange(caret[0], caret[1])
+  }
   updateJump()
 }
 
@@ -249,6 +257,25 @@ function markBot(bot: string): void {
   else if (rows[0]) void mark([rows[0].id], true)
 }
 
+/** Правка настройки опроса по SSH: добавить, удалить сервер, включить, выключить. */
+async function changeSsh(change: SshChange): Promise<void> {
+  try {
+    const answer = await orca.plugin.request('ssh.change', change)
+    if (state.snapshot) state.snapshot = { ...state.snapshot, ssh: answer.ssh }
+    state.sshError = answer.reason ?? null
+    if (change.action === 'add' && !answer.reason) state.sshDraft = ''
+  } catch (error) {
+    state.sshError = `Настройка не изменилась: ${text(error)}`
+  }
+  draw()
+  await load()
+}
+
+function addHost(): void {
+  const host = (state.sshDraft ?? '').trim()
+  if (host) void changeSsh({ action: 'add', host })
+}
+
 function toggleBot(bot: string): void {
   const open = new Set(state.openBots ?? [])
   if (open.has(bot)) open.delete(bot)
@@ -288,6 +315,10 @@ root.addEventListener('click', (event) => {
   const target = event.target as Element
   if (target.closest('#refresh')) return void load()
   if (target.closest('#jump')) return currentCard()?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  if (target.closest('#ssh-add')) return addHost()
+  if (target.closest('#ssh-toggle')) return void changeSsh({ action: state.snapshot?.ssh?.enabled ? 'disable' : 'enable' })
+  const removed = target.closest<HTMLElement>('[data-ssh-remove]')?.dataset.sshRemove
+  if (removed !== undefined) return void changeSsh({ action: 'remove', host: removed })
   if (target.closest('#warm')) {
     state.warmOnly = !state.warmOnly
     saveFilter()
@@ -318,12 +349,20 @@ root.addEventListener('click', (event) => {
   const id = target.closest<HTMLElement>('.session:not(:disabled)')?.dataset.id
   if (id) void open(id)
 })
+root.addEventListener('input', (event) => {
+  const field = event.target as HTMLInputElement
+  if (field.id === 'ssh-host') state.sshDraft = field.value
+})
+root.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && (event.target as Element).id === 'ssh-host') addHost()
+})
 // `toggle` не всплывает, поэтому ловим на погружении.
 root.addEventListener(
   'toggle',
   (event) => {
     const details = event.target as HTMLDetailsElement
     if (details.id === 'old') state.oldOpen = details.open
+    if (details.id === 'ssh') state.sshOpen = details.open
   },
   true
 )

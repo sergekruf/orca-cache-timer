@@ -14,6 +14,7 @@ import {
   plural,
   sessionHtml,
   split,
+  sshHtml,
   unreadCount,
   unreadPillHtml,
   visible,
@@ -341,4 +342,15 @@ test('открытый чат в свёрнутом боте подсвечив�
   assert.ok(!/data-id="x" aria-current/.test(open))
   // Сам бот не раскрывается.
   assert.match(panelHtml({ ...idle, snapshot: snapshot(rows), current: { workspaceId: 'wb', sessionId: 'y' } }, now), /group" data-bot="Помощник"/)
+})
+
+test('блок SSH: видно состояние, серверы можно удалить, опрос — выключить', () => {
+  const off = sshHtml({ enabled: false, hosts: [] }, {})
+  assert.match(off, /Серверы по SSH: <span class="ssh-status">выключено/)
+  assert.match(off, /id="ssh-toggle" disabled/)
+  const on = sshHtml({ enabled: true, hosts: ['demo@example.com'] }, { sshOpen: true, sshError: 'a<b' })
+  assert.match(on, /опрос включён · 1 сервер</)
+  assert.match(on, /data-ssh-remove="demo@example.com"/)
+  assert.match(on, /Выключить опрос/)
+  assert.match(on, /a&lt;b/)
 })

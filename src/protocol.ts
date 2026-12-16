@@ -62,6 +62,19 @@ export type BrandLoad = {
   avg: Partial<Record<Brand, number>>
 }
 
+/** Опрос серверов по SSH: выключен, пока пользователь сам не впишет адрес и не включит его. */
+export type SshSettings = {
+  enabled: boolean
+  /** Адреса, которые вписал пользователь: `[пользователь@]сервер[:порт]`. */
+  hosts: string[]
+}
+
+export type SshChange =
+  | { action: 'add'; host: string }
+  | { action: 'remove'; host: string }
+  | { action: 'enable' }
+  | { action: 'disable' }
+
 export type SessionsSnapshot = {
   rows: SessionRow[]
   /** Когда воркер последний раз читал логи (мс). */
@@ -72,6 +85,8 @@ export type SessionsSnapshot = {
   warnings: string[]
   /** Средняя нагрузка; нет у снимков старых версий воркера. */
   load?: BrandLoad
+  /** Настройка опроса по SSH; нет у снимков старых версий воркера. */
+  ssh?: SshSettings
 }
 
 /**
@@ -95,6 +110,8 @@ declare module 'orca' {
      * становится жирным в сайдбаре), иначе пометка хранится в хранилище плагина.
      */
     'sessions.mark': { input: { ids: string[]; unread: boolean }; output: { ok: boolean; reason?: string } }
+    /** Изменить настройку опроса по SSH; `reason` — почему не вышло. */
+    'ssh.change': { input: SshChange; output: { ssh: SshSettings; reason?: string } }
     /** Какой чат открыт в Orca сейчас; null — открыт не чат (настройки) или узнать не удалось. */
     'sessions.current': { output: CurrentChat | null }
   }

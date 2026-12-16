@@ -22,6 +22,7 @@ const demo: PanelState = {
         bot: row.workspace === BOT ? BOT : null,
         unread: row.id === 'f' ? 'orca' : row.id === 'e' ? 'panel' : null
       })),
+    ssh: { enabled: false, hosts: [] },
     load: { windowMs: 3_600_000, observedMs: 3_600_000, avg: { claude: 1.4, openai: 0.3, deepseek: 0.1 } }
   },
   failure: null,

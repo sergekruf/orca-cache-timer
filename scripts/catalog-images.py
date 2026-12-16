@@ -113,7 +113,7 @@ li { flex-direction: column; gap: 6px; padding-top: 14px; border-top: 1px solid 
 const root = document.getElementById('panel').shadowRoot;
 const keep = new Set(['a', 'c', 'f']);
 root.querySelectorAll('.session').forEach((el) => { if (!keep.has(el.dataset.id)) el.remove(); });
-root.querySelector('details')?.remove();
+root.querySelectorAll('details').forEach((el) => el.remove());
 root.querySelectorAll('.group, #brands').forEach((el) => el.remove());
 root.getElementById('unread').textContent = 'непрочитанных 1';
 root.getElementById('warm').textContent = 'тёплых 2 из 3';

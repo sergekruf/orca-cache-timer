@@ -1,6 +1,6 @@
 # orca-cache-timer
 
-> **Orca plugin.** A sidebar panel that shows how much prompt-cache time is left for every agent session (Claude, Codex, DeepSeek). It reads the agents' own logs, shows which chats finished while you were away (unread) and lets you mark any chat unread or read; it works on macOS with Orca 1.4.259 or newer. Install: `orca plugin install sergekruf/orca-cache-timer`. The interface and the rest of this README are in Russian.
+> **Orca plugin.** A sidebar panel that shows how much prompt-cache time is left for every agent session (Claude, Codex, DeepSeek). It reads the agents' own logs, shows which chats finished while you were away (unread) and lets you mark any chat unread or read; it works on macOS with Orca 1.4.259 or newer. Optional SSH polling for sessions on your own Orca server is off by default: it runs only for hosts you type into the panel and only after you turn it on; then, at most every 30 seconds while the panel is open, it runs a read-only `python3` script on those hosts. Install: `orca plugin install sergekruf/orca-cache-timer`. The interface and the rest of this README are in Russian.
 
 Orca-плагин: боковая панель «Кэш сессий» — сколько ещё жив кэш промпта у каждой сессии (Claude, Codex, DeepSeek).
 
@@ -69,25 +69,31 @@ Orca-плагин: боковая панель «Кэш сессий» — ск�
 
 Какой лог у какого чата — берётся из базы сессий Orca (`agent-session-domain.db` в папке данных Orca, только чтение): id чата → id сессии агента. Список рабочих пространств, статусы и терминальные агенты — из host API (`workspace.list`, `agents.list`, событие `agent.status.changed`).
 
-### Сессии на удалённых серверах Orca
+### Серверы по SSH (по умолчанию выключено)
 
-Проект, открытый на сервере Orca («окружение», подключённое по SSH: в CLI это `--environment`), живёт в базе Orca на сервере, и логи его агентов лежат там же — локальная база и локальные логи его не видят. Для таких сессий воркер:
+Проект, открытый на сервере Orca («окружение», в CLI это `--environment`), живёт в базе Orca на сервере, и логи его агентов лежат там же, поэтому локальные данные его не показывают. Плагин может читать такие сессии по SSH, но только если вы сами это включите.
 
-- берёт список серверов из профиля Orca (SSH-цели с id окружения, домен `sshTargets` в `profiles/local-default/profile-state.db`, только чтение) и их названия из `orca-environments.json`;
-- раз в 30 секунд на каждый сервер выполняет `ssh <хост> python3 -` со скриптом из `src/remote-script.ts`: он только читает базу сессий Orca на сервере (`~/.orca/agent-session-domain.db`) и хвосты логов агентов и отдаёт лишь поля `usage`, время и модель — без текста переписки;
-- названия проекта и пространства и статус агента берёт из `orca agent list --environment <id>`.
+Пока вы не впишете сервер и не включите опрос, плагин не запускает `ssh` ни разу. Серверы он сам не ищет: SSH-цели Orca и `orca-environments.json` не читает.
 
-SSH идёт без вопросов (`BatchMode=yes`) с ключом и пользователем из SSH-цели Orca: ключ должен быть в ssh-agent или связке ключей macOS. Если SSH не сработал, сессии сервера показываются без таймера, а сверху — предупреждение с причиной. На сервере нужен `python3` (для DeepSeek ещё `zstd`).
+Как включить: блок «Серверы по SSH» вверху панели → впишите адрес (`user@example.com`, `example.com:2222` или имя из `~/.ssh/config`) → «Добавить» → «Включить опрос». В заголовке блока всегда видно, включён ли опрос и сколько серверов вписано. Там же опрос выключается, а сервер удаляется; запущенный в этот момент `ssh` обрывается. Настройка лежит в хранилище плагина (`storage:own`).
+
+Что происходит, когда опрос включён:
+
+- не чаще раза в 30 секунд, пока открыта панель, плагин выполняет для каждого вписанного сервера `ssh <адрес> python3 -` и передаёт скрипт из `src/remote-script.ts`;
+- скрипт работает только на чтение: открывает базу сессий Orca на сервере (`~/.orca/agent-session-domain.db`) в режиме `ro` и читает хвосты логов агентов. Возвращает id, названия, папки и время сессий, модель и поля `usage`, без текста переписки. На сервере ничего не сохраняет;
+- названия проекта и пространства и статус агента берутся из `orca environment list` и `orca agent list --environment <id>`. Нужное окружение Orca ищется по адресу сервера в его названии; если не нашлось, вместо проекта показана папка.
+
+`ssh` запускается без shell и без вопросов (`BatchMode=yes`): ключ должен быть в ssh-agent или связке ключей macOS, а сервер — уже в `known_hosts`. Адрес, который начинается с дефиса или содержит пробелы и спецсимволы, плагин не примет. Если SSH не сработал, сверху будет предупреждение с причиной. На сервере нужен `python3` (для DeepSeek ещё `zstd`).
 
 Плагин ничего не пишет в логи агентов и базу Orca. Единственное, что он меняет в Orca, — отметку «не прочитано» у пространства, когда её ставят или снимают кнопкой на карточке. Панель — HTML (`src/panel.ts`, разметка и стили в `src/view.ts`, логотипы в `src/logos.ts`): компонент `Image` в компонентных панелях этой версии Orca не рисуется, а логотипам нужен inline SVG. Таймер тикает в панели раз в секунду; логи перечитываются не чаще раза в 10 секунд (панель спрашивает раз в 12 секунд, файл без изменений повторно не разбирается).
 
 ## Доступы
 
-- `trusted-worker` — свой Node-процесс: читает логи агентов, базу сессий Orca и активные вкладки из профиля Orca, а для удалённых серверов Orca заходит на них по SSH (только чтение) и вызывает `orca agent list --environment`; через CLI Orca ставит и снимает отметку «не прочитано» и открывает чаты ботов;
+- `trusted-worker` — свой Node-процесс: читает логи агентов, базу сессий Orca и активные вкладки из профиля Orca, по SSH заходит только на серверы, которые вы вписали в панели, и только при включённом опросе (по умолчанию выключен); через CLI Orca ставит и снимает отметку «не прочитано» и открывает чаты ботов;
 - `agent:read` — события смены статуса агента;
 - `workspace:read` — названия проектов и рабочих пространств и событие смены пространства в фокусе (`workspace.changed`);
 - `workspace:write` — только чтобы открыть рабочее пространство по клику (`workspace.open`, `terminal.focus`); отметку «не прочитано» ставит CLI Orca (`orca worktree set`).
-- `storage:own` — своё хранилище плагина: включённые фильтры панели, раскрытые боты и пометки «не прочитано» для чатов, которые Orca пометить не умеет.
+- `storage:own` — своё хранилище плагина: включённые фильтры панели, раскрытые боты, пометки «не прочитано» для чатов, которые Orca пометить не умеет, и настройка опроса по SSH.
 
 ## Установка
 
@@ -99,7 +105,7 @@ SSH идёт без вопросов (`BatchMode=yes`) с ключом и пол
    orca plugin install https://github.com/sergekruf/orca-cache-timer --json
    ```
 
-   Короткая запись — `orca plugin install sergekruf/orca-cache-timer`, конкретная версия — `sergekruf/orca-cache-timer@v0.4.3`. Первый запуск ничего не ставит, а печатает список доступов (раздел «Доступы» выше) и ту же команду с `--approve <отпечаток>`.
+   Короткая запись — `orca plugin install sergekruf/orca-cache-timer`, конкретная версия — `sergekruf/orca-cache-timer@v0.4.4`. Первый запуск ничего не ставит, а печатает список доступов (раздел «Доступы» выше) и ту же команду с `--approve <отпечаток>`.
 2. Сверить список доступов и выполнить напечатанную команду с `--approve`.
 3. Открыть панель: значок «Кэш сессий» в правой боковой панели или `orca plugin open sergekruf.cache-timer --panel cache-timer`.
 
@@ -111,7 +117,7 @@ SSH идёт без вопросов (`BatchMode=yes`) с ключом и пол
 - их логи на стандартных местах: `~/.claude/projects/`, `~/.codex/sessions/`, `~/.dsh/sessions/` (у чата со своей папкой настроек агента берётся она);
 - база сессий Orca `~/Library/Application Support/orca/agent-session-domain.db` — создаётся самой Orca.
 
-Обновление: `orca plugin update sergekruf.cache-timer`. После 0.2.2 добавился доступ `storage:own` — при обновлении с 0.2.x Orca попросит одобрить список доступов заново. Удаление: `orca plugin uninstall sergekruf.cache-timer`.
+Обновление: `orca plugin update sergekruf.cache-timer`. После 0.2.2 добавился доступ `storage:own` — при обновлении с 0.2.x Orca попросит одобрить список доступов заново. После обновления с 0.4.3 сессии с серверов пропадут из панели, пока вы не впишете сервер и не включите опрос. Удаление: `orca plugin uninstall sergekruf.cache-timer`.
 
 ## Разработка
 
@@ -142,7 +148,7 @@ DEMO_HTML=/tmp/panel.html orca plugin test . --json   # src/demo.test.ts пиш�
 - Запросы субагентов лежат в отдельных логах и не учитываются.
 - Подсветка открытого чата опирается на внутренний профиль Orca. Если его формат изменится, подсветки не будет, остальное работает. Агент в терминальной вкладке точно не определяется: подсвечивается его пространство.
 - Клик открывает рабочее пространство, а в нём остаётся та вкладка, что была активна последней: способа показать вкладку конкретного чата в host API плагинов (1.10) и в CLI нет. У чатов нет терминала, поэтому `terminal.focus` их не принимает, а `agent.resume` запустил бы вторую копию сессии в фоне. Внутренний метод Orca `session.tabs.activate` это умеет, но плагину пришлось бы читать токен управления приложением из `orca-runtime.json` — так делать не стали.
-- Проверено на macOS. Удалённые серверы Orca читаются по SSH с задержкой до 30 секунд; карточку такой сессии можно открыть кликом, только если Orca отдаёт её рабочее пространство плагину, иначе карточка неактивна. Обычные SSH-проекты без сервера Orca и WSL-сессии не читаются.
+- Проверено на macOS. Серверы при включённом опросе по SSH читаются с задержкой до 30 секунд; карточку такой сессии можно открыть кликом, только если Orca отдаёт её рабочее пространство плагину, иначе карточка неактивна. Обычные SSH-проекты без сервера Orca и WSL-сессии не читаются.
 
 ## Лицензия
 

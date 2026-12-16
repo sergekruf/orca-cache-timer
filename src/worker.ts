@@ -7,17 +7,16 @@ import { openBotChat, setWorkspaceUnread } from './botcli'
 import { LoadTracker } from './load'
 import { LogReader, type CacheInfo } from './logs'
 import { readOrcaSessions, type OrcaSession } from './orcadb'
-import { readRemote, readRemoteTargets, type RemoteResult, type RemoteTarget } from './remote'
-import type { AgentState, CurrentChat, SessionRow, SessionsSnapshot } from './protocol'
+import { readRemote, type Exec, type RemoteResult } from './remote'
+import { parseAddress, parseSettings, SSH_KEY, SSH_OFF } from './ssh-settings'
+import type { AgentState, CurrentChat, SessionRow, SessionsSnapshot, SshSettings } from './protocol'
 
 /** Логи перечитываются не чаще этого. */
 export const MIN_READ_INTERVAL = 10_000
 /** Список рабочих пространств и их агентов обновляется не чаще этого. */
 const HOST_SWEEP_INTERVAL = 60_000
-/** Логи на удалённых серверах читаются по SSH не чаще этого. */
+/** Если пользователь включил опрос серверов по SSH, каждый сервер читается не чаще этого. */
 export const REMOTE_INTERVAL = 30_000
-/** Список удалённых серверов перечитывается из профиля Orca не чаще этого. */
-const TARGETS_INTERVAL = 5 * 60_000
 
 type Workspace = {
   id: string
@@ -45,8 +44,8 @@ type HostAgent = {
 export type WorkerDeps = {
   logs?: Pick<LogReader, 'read'>
   readSessions?: () => Promise<OrcaSession[]>
-  readTargets?: () => Promise<RemoteTarget[]>
-  readRemote?: (target: RemoteTarget) => Promise<RemoteResult>
+  /** Запуск ssh и CLI Orca при опросе серверов. */
+  exec?: Exec
   /** Открыть чат бота во вкладке (`orca bot chats open`); бросает ошибку с причиной. */
   openBotChat?: (bot: string, chatId: string) => Promise<void>
   /** Отметка «не прочитано» у пространства (`orca worktree set --unread|--read`). */
@@ -160,8 +159,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   const logs = deps.logs ?? new LogReader()
   const readSessions = deps.readSessions ?? (() => readOrcaSessions())
   const now = deps.now ?? (() => Date.now())
-  const readTargets = deps.readTargets ?? (() => readRemoteTargets())
-  const fetchRemote = deps.readRemote ?? readRemote
+  const exec = deps.exec
   const openChat = deps.openBotChat ?? openBotChat
   const setUnread = deps.setWorkspaceUnread ?? ((id: string, unread: boolean) => setWorkspaceUnread(id, unread))
   const tabs = deps.tabs ?? new TabsReader()
@@ -182,6 +180,15 @@ export default function activate(orca: OrcaWorkerApi): void {
       // Не сохранилось — пометки живут до перезапуска воркера.
     })
   }
+  let ssh: SshSettings = SSH_OFF
+  const sshLoaded = orca.storage
+    .get(SSH_KEY)
+    .then((value) => {
+      ssh = parseSettings(value)
+    })
+    .catch(() => {
+      // Настройку не прочитать — опрос остаётся выключенным.
+    })
   /** Когда получены отметки Orca «не прочитано». */
   let statusAt = -Infinity
   /** Id чатов ботов из базы Orca: их открывает `orca bot chats open`. */
@@ -197,44 +204,41 @@ export default function activate(orca: OrcaWorkerApi): void {
   let sweptAt = -Infinity
   /** Последний статус по id сессии Orca, id сессии агента и id терминала. */
   const live = new Map<string, LiveState>()
-  let targets: RemoteTarget[] = []
-  let targetsAt = -Infinity
-  let targetsError: string | null = null
-  /** Последний ответ каждого удалённого сервера и когда его спрашивали. */
-  const remote = new Map<string, { at: number; result: RemoteResult | null; busy: boolean }>()
+  /** Последний ответ каждого сервера из настройки, когда его спрашивали и чем оборвать ssh. */
+  const remote = new Map<string, { at: number; result: RemoteResult | null; busy: boolean; stop: AbortController }>()
+
+  /** Серверы для опроса: только вписанные пользователем и только при включённом опросе. */
+  const polled = (): string[] => (ssh.enabled ? ssh.hosts : [])
 
   /**
-   * Удалённые серверы читаются в фоне: SSH медленнее локального диска, и снимок их не ждёт.
+   * Серверы читаются в фоне: SSH медленнее локального диска, и снимок их не ждёт.
    * Когда ответ приходит, панели говорят обновиться.
    */
-  async function refreshRemote(at: number): Promise<void> {
-    if (at - targetsAt >= TARGETS_INTERVAL) {
-      targetsAt = at
-      try {
-        targets = await readTargets()
-        targetsError = null
-      } catch (error) {
-        targetsError = `Список удалённых серверов Orca не прочитан: ${message(error)}`
-      }
-    }
-    for (const target of targets) {
-      const known = remote.get(target.environmentId)
+  function refreshRemote(at: number): void {
+    for (const host of polled()) {
+      const known = remote.get(host)
       if (known && (known.busy || at - known.at < REMOTE_INTERVAL)) continue
-      const entry = { at, result: known?.result ?? null, busy: true }
-      remote.set(target.environmentId, entry)
-      void fetchRemote(target)
-        .then((result) => {
-          entry.result = result
-        })
-        .catch((error) => {
-          entry.result = { sessions: [], warning: `Сервер «${target.name}»: ${message(error)}` }
-        })
-        .finally(() => {
-          entry.busy = false
-          // Следующий снимок соберётся заново, а не вернёт кэш без этих строк.
-          if (snapshot) snapshot = { ...snapshot, nextReadAt: 0 }
-          orca.panels.post('sessions.stale', { at: now() })
-        })
+      const entry = { at, result: known?.result ?? null, busy: true, stop: new AbortController() }
+      remote.set(host, entry)
+      void readRemote(host, entry.stop.signal, exec).then((result) => {
+        entry.result = result
+        entry.busy = false
+        // Пока сервер отвечал, опрос выключили или сервер удалили: ответ не нужен.
+        if (remote.get(host) !== entry) return
+        // Следующий снимок соберётся заново, а не вернёт кэш без этих строк.
+        if (snapshot) snapshot = { ...snapshot, nextReadAt: 0 }
+        orca.panels.post('sessions.stale', { at: now() })
+      })
+    }
+  }
+
+  /** Обрывает ssh и забывает ответы серверов, которые больше не опрашиваются. */
+  function dropRemote(): void {
+    const keep = new Set(polled())
+    for (const [host, entry] of remote) {
+      if (keep.has(host)) continue
+      entry.stop.abort()
+      remote.delete(host)
     }
   }
 
@@ -323,6 +327,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const warnings: string[] = []
     const startedAt = now()
     await marksLoaded
+    await sshLoaded
     const listed = await listWorkspaces(warnings)
     if (listed && startedAt - sweptAt >= HOST_SWEEP_INTERVAL) {
       sweptAt = startedAt
@@ -381,14 +386,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
     }
 
-    // Сессии на удалённых серверах Orca.
-    await refreshRemote(startedAt)
-    if (targetsError) warnings.push(targetsError)
-    for (const target of targets) {
-      const result = remote.get(target.environmentId)?.result
+    // Сессии на серверах, которые пользователь вписал и включил.
+    refreshRemote(startedAt)
+    for (const address of polled()) {
+      const result = remote.get(address)?.result
       if (!result) continue
       if (result.warning) warnings.push(result.warning)
-      const hostId = `runtime:${target.environmentId}`
+      const hostId = result.environmentId && `runtime:${result.environmentId}`
       for (const session of result.sessions) {
         if (seen.has(session.sessionId)) continue
         seen.add(session.sessionId)
@@ -396,6 +400,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         // Открыть можно, только если Orca отдаёт это пространство плагину.
         const workspace =
           (session.folder &&
+            hostId &&
             workspaces.find((w) => w.path === session.folder && w.hostId === hostId)) ||
           null
         const known = live.get(session.sessionId)
@@ -415,7 +420,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             ),
             project: session.project ?? workspace?.project ?? null,
             workspace: session.workspace ?? workspace?.name ?? null,
-            host: target.host
+            host: parseAddress(address)?.host ?? address
           },
           sortAt: session.info.lastAt ?? session.updatedAt ?? 0
         })
@@ -472,7 +477,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       readAt,
       nextReadAt: readAt + MIN_READ_INTERVAL,
       warnings,
-      load: tracker.load(readAt)
+      load: tracker.load(readAt),
+      ssh
     }
   }
 
@@ -490,6 +496,32 @@ export default function activate(orca: OrcaWorkerApi): void {
   const invalidate = (): void => {
     if (snapshot) snapshot = { ...snapshot, nextReadAt: 0 }
   }
+
+  orca.panels.handle('ssh.change', async (change) => {
+    await sshLoaded
+    let { enabled, hosts } = ssh
+    if (change.action === 'add') {
+      const host = change.host.trim()
+      if (!parseAddress(host)) {
+        return { ssh, reason: 'Адрес не подходит. Нужен вид user@example.com, example.com:2222 или имя из ~/.ssh/config' }
+      }
+      if (!hosts.includes(host)) hosts = [...hosts, host]
+    } else if (change.action === 'remove') {
+      hosts = hosts.filter((host) => host !== change.host)
+    } else {
+      enabled = change.action === 'enable'
+    }
+    // Без серверов опрос выключен: следующий вписанный адрес сам по себе его не запустит.
+    ssh = { enabled: enabled && hosts.length > 0, hosts }
+    dropRemote()
+    invalidate()
+    try {
+      await orca.storage.set(SSH_KEY, ssh)
+    } catch (error) {
+      return { ssh, reason: `Настройка действует до перезапуска Orca, сохранить не удалось: ${message(error)}` }
+    }
+    return { ssh }
+  })
 
   /**
    * Чат открыт из панели: пометка снимается, как в Orca при открытии. Отметку Orca у пространства

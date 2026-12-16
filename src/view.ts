@@ -1,7 +1,7 @@
 // Разметка панели. Чистые функции от снимка и времени: их проверяют тесты без браузера.
 import { agentLabel, brand, BRANDS, cacheLine, headLine, remaining, type Brand, type CacheLine } from './format'
 import { BRAND_NAMES, LOGOS } from './logos'
-import type { CurrentChat, SessionRow, SessionsSnapshot } from './protocol'
+import type { CurrentChat, SessionRow, SessionsSnapshot, SshSettings } from './protocol'
 
 const DAY = 24 * 60 * 60 * 1000
 
@@ -292,6 +292,36 @@ export type PanelState = {
   hints?: Record<string, Hint>
   /** Чат, открытый сейчас в Orca. */
   current?: CurrentChat | null
+  /** Блок «Серверы по SSH»: раскрыт ли, что набрано в поле и почему правка не прошла. */
+  sshOpen?: boolean
+  sshDraft?: string
+  sshError?: string | null
+}
+
+/** Настройка опроса по SSH: видно, включён ли он, какие серверы вписаны; здесь же выключается. */
+export function sshHtml(ssh: SshSettings, state: Pick<PanelState, 'sshOpen' | 'sshDraft' | 'sshError'>): string {
+  const n = ssh.hosts.length
+  const status = ssh.enabled ? `опрос включён · ${n} ${plural(n, 'сервер', 'сервера', 'серверов')}` : 'выключено'
+  const hosts = ssh.hosts.map(
+    (host) =>
+      `<li><span class="ssh-name" title="${escape(host)}">${escape(host)}</span>` +
+      `<button class="ssh-btn" data-ssh-remove="${escape(host)}" aria-label="${escape(`Удалить ${host}`)}">Удалить</button></li>`
+  )
+  return (
+    `<details id="ssh"${state.sshOpen ? ' open' : ''}>` +
+    `<summary>Серверы по SSH: <span class="ssh-status${ssh.enabled ? ' on' : ''}">${status}</span></summary>` +
+    `<div class="ssh-body">` +
+    `<p>Для сессий на вашем сервере Orca. Если включить, плагин не чаще раза в 30 секунд, пока открыта панель, ` +
+    `заходит по SSH на вписанные серверы и запускает там скрипт python3. Скрипт только читает базу сессий Orca и логи агентов.</p>` +
+    (n > 0 ? `<ul>${hosts.join('')}</ul>` : '') +
+    `<div class="ssh-add"><input id="ssh-host" type="text" maxlength="330" spellcheck="false" autocapitalize="off" autocomplete="off"` +
+    ` placeholder="user@example.com" aria-label="Адрес сервера" value="${escape(state.sshDraft ?? '')}">` +
+    `<button class="ssh-btn" id="ssh-add">Добавить</button></div>` +
+    (state.sshError ? `<p class="ssh-error" role="alert">${escape(state.sshError)}</p>` : '') +
+    `<button class="ssh-btn${ssh.enabled || n === 0 ? '' : ' main'}" id="ssh-toggle"${n === 0 ? ' disabled title="Сначала добавьте сервер"' : ''}>` +
+    `${ssh.enabled ? 'Выключить опрос' : 'Включить опрос'}</button>` +
+    `</div></details>`
+  )
 }
 
 /** Что оставляет фильтр «тёплые»: кэш жив (и дисковый у DeepSeek) или агент отвечает прямо сейчас. */
@@ -480,6 +510,7 @@ export function panelHtml(state: PanelState, now: number): string {
         `<span class="sep">·</span>таймер — остаток кэша</p>`
     )
   }
+  if (snapshot?.ssh) parts.push(sshHtml(snapshot.ssh, state))
   if (failure) parts.push(callout('danger', failure))
   for (const warning of snapshot?.warnings ?? []) parts.push(callout('warning', warning))
   if (!snapshot && !failure) parts.push(`<p class="hint">Читаю логи сессий…</p>`)
@@ -648,4 +679,23 @@ summary.here-exact, summary.here-top, summary.here-space { color: var(--orca-for
 details { margin-top: 10px; }
 summary { padding: 4px 2px; font-size: 12px; color: var(--orca-muted-foreground); cursor: pointer; border-radius: 4px; }
 details[open] summary { margin-bottom: 6px; }
+#ssh { margin: 0 0 8px; }
+#ssh summary { font-size: 11px; padding: 2px; }
+.ssh-status.on { color: var(--ok); font-weight: 600; }
+.ssh-body { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 8px 10px; font-size: 12px;
+  background: var(--orca-card); border: 1px solid var(--orca-border); border-radius: 6px; }
+.ssh-body p { margin: 0; color: var(--orca-muted-foreground); }
+.ssh-body .ssh-error { color: var(--danger); }
+.ssh-body ul { width: 100%; margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; }
+.ssh-body li, .ssh-add { display: flex; align-items: center; gap: 6px; width: 100%; }
+.ssh-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#ssh-host { flex: 1; min-width: 0; padding: 3px 7px; font: inherit; color: inherit; background: var(--orca-background);
+  border: 1px solid var(--orca-border); border-radius: 5px; }
+.ssh-btn { flex: none; padding: 3px 9px; font: inherit; color: inherit; background: none; cursor: pointer;
+  border: 1px solid var(--orca-border); border-radius: 5px; }
+.ssh-btn:hover:not(:disabled) { background: var(--orca-accent); }
+.ssh-btn:disabled { opacity: .5; cursor: default; }
+.ssh-btn.main { color: var(--orca-background); background: var(--orca-foreground); border-color: var(--orca-foreground); }
+.ssh-btn.main:hover { background: color-mix(in srgb, var(--orca-foreground) 85%, var(--orca-background)); }
+.ssh-btn:focus-visible, #ssh-host:focus-visible { outline: 2px solid var(--orca-ring); outline-offset: 1px; }
 `
