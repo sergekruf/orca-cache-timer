@@ -1,4 +1,5 @@
 // Контракт панель <-> воркер. Его читают и src/panel.tsx, и src/worker.ts.
+import type { Brand } from './format'
 
 /** Как показывать кэш сессии. */
 export type CacheKind =
@@ -35,6 +36,30 @@ export type SessionRow = {
   cachedTokens: number | null
   /** Почему нет данных, по-русски; null, когда всё связано. */
   note: string | null
+  /** Адрес удалённого сервера Orca, где идёт сессия; null — на этом компьютере. */
+  host?: string | null
+  /**
+   * Имя бота, если сессия в папке бота Orca (`~/.orca/bots/…`). Панель собирает такие строки
+   * под карточкой бота; чат открывается через `orca bot chats open`.
+   */
+  bot?: string | null
+  /**
+   * Не прочитано: `orca` — Orca пометила пространство (агент закончил, пока вы не смотрели, или
+   * пометка поставлена через `orca worktree set --unread`); `panel` — пометка только в хранилище
+   * плагина (отдельный чат бота или сессия без своего пространства: Orca так не умеет).
+   * Нет поля — прочитано.
+   */
+  unread?: 'orca' | 'panel' | null
+}
+
+/** Средняя нагрузка по нейросетям за последний час (см. src/load.ts). */
+export type BrandLoad = {
+  /** Окно, за которое считается среднее (мс). */
+  windowMs: number
+  /** Сколько времени внутри окна воркер видел статусы: только оно идёт в среднее (мс). */
+  observedMs: number
+  /** Среднее число одновременно отвечающих сессий нейросети за наблюдаемое время. */
+  avg: Partial<Record<Brand, number>>
 }
 
 export type SessionsSnapshot = {
@@ -45,17 +70,38 @@ export type SessionsSnapshot = {
   nextReadAt: number
   /** Сообщения о недоступных источниках (база Orca, host API). */
   warnings: string[]
+  /** Средняя нагрузка; нет у снимков старых версий воркера. */
+  load?: BrandLoad
 }
+
+/**
+ * Чат, открытый сейчас в Orca. `sessionId` — id сессии активной вкладки-чата (точно); null —
+ * активная вкладка не чат или неизвестна, тогда известно только пространство `workspaceId`.
+ */
+export type CurrentChat = { workspaceId: string | null; sessionId: string | null }
 
 declare module 'orca' {
   interface PluginRequests {
     /** Снимок всех сессий; логи перечитываются не чаще раза в 10 с. */
     'sessions.list': { output: SessionsSnapshot }
-    /** Показать рабочее пространство сессии (и её терминал, если он есть). */
+    /**
+     * Показать рабочее пространство сессии (и её терминал, если он есть), а чат бота — в его вкладке.
+     * `opened` — только если на экране именно этот чат: вкладку обычного чата Orca плагинам
+     * переключать не даёт, тогда `reason` говорит, что сделать.
+     */
     'sessions.open': { input: { id: string }; output: { opened: boolean; reason?: string } }
+    /**
+     * Пометить сессии непрочитанными или прочитанными. Где можно — через Orca (пространство
+     * становится жирным в сайдбаре), иначе пометка хранится в хранилище плагина.
+     */
+    'sessions.mark': { input: { ids: string[]; unread: boolean }; output: { ok: boolean; reason?: string } }
+    /** Какой чат открыт в Orca сейчас; null — открыт не чат (настройки) или узнать не удалось. */
+    'sessions.current': { output: CurrentChat | null }
   }
   interface PluginPanelEvents {
     /** Агент сменил статус: панели стоит запросить свежий снимок. */
     'sessions.stale': { at: number }
+    /** Сменилось пространство в фокусе: панели стоит спросить `sessions.current` сразу. */
+    'sessions.focus': { at: number }
   }
 }

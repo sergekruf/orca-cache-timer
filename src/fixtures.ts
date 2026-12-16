@@ -20,11 +20,16 @@ export const row = (patch: Partial<SessionRow> & Pick<SessionRow, 'id' | 'title'
   ...patch
 })
 
-export const snapshot = (rows: SessionRow[], warnings: string[] = []): SessionsSnapshot => ({
+export const snapshot = (
+  rows: SessionRow[],
+  warnings: string[] = [],
+  load?: SessionsSnapshot['load']
+): SessionsSnapshot => ({
   rows,
   readAt: now,
   nextReadAt: now + 10_000,
-  warnings
+  warnings,
+  ...(load ? { load } : {})
 })
 
 export const mixed = snapshot([
@@ -75,5 +80,18 @@ export const mixed = snapshot([
     lastAt: null,
     cachedTokens: null,
     note: 'файл лога не найден'
+  }),
+  row({
+    id: 'k',
+    title: 'Иллюстрации',
+    project: 'Сайт студии',
+    agent: 'gemini',
+    model: 'gemini-3-pro',
+    state: 'working',
+    cache: 'unknown',
+    ttlMs: null,
+    lastAt: now - minute,
+    cachedTokens: null,
+    note: 'лог агента не читается'
   })
-])
+], [], { windowMs: 60 * minute, observedMs: 60 * minute, avg: { claude: 1.4, openai: 0.3, gemini: 0.6 } })

@@ -29,12 +29,28 @@ export function ago(ms: number): string {
   return `${Math.floor(hours / 24)} дн назад`
 }
 
-const AGENTS: Record<string, string> = { claude: 'Claude', codex: 'Codex', dsh: 'DeepSeek' }
+const AGENTS: Record<string, string> = {
+  claude: 'Claude',
+  codex: 'Codex',
+  dsh: 'DeepSeek',
+  gemini: 'Gemini',
+  antigravity: 'Antigravity'
+}
 export const agentLabel = (agent: string): string => AGENTS[agent] ?? agent
 
-export type Brand = 'claude' | 'openai' | 'deepseek' | 'unknown'
+export type Brand = 'claude' | 'openai' | 'deepseek' | 'gemini' | 'kimi' | 'minimax' | 'qwen' | 'glm' | 'unknown'
 
-const AGENT_BRANDS: Record<string, Brand> = { claude: 'claude', codex: 'openai', dsh: 'deepseek' }
+/** Порядок чипов в строке нейросетей при равной нагрузке. */
+export const BRANDS: readonly Brand[] = ['claude', 'openai', 'gemini', 'deepseek', 'kimi', 'minimax', 'qwen', 'glm', 'unknown']
+
+const AGENT_BRANDS: Record<string, Brand> = {
+  claude: 'claude',
+  codex: 'openai',
+  dsh: 'deepseek',
+  gemini: 'gemini',
+  antigravity: 'gemini',
+  kimi: 'kimi'
+}
 
 /** Чей логотип рисовать: сначала по имени модели, без неё — по агенту. */
 export function brand(row: Pick<SessionRow, 'agent' | 'model'>): Brand {
@@ -42,6 +58,11 @@ export function brand(row: Pick<SessionRow, 'agent' | 'model'>): Brand {
   if (/claude|opus|sonnet|haiku|fable|mythos/.test(model)) return 'claude'
   if (/deepseek/.test(model)) return 'deepseek'
   if (/^(gpt|o\d|codex|chatgpt)/.test(model)) return 'openai'
+  if (/gemini|gemma/.test(model)) return 'gemini'
+  if (/kimi|moonshot/.test(model)) return 'kimi'
+  if (/minimax|abab/.test(model)) return 'minimax'
+  if (/qwen|qwq/.test(model)) return 'qwen'
+  if (/glm|zhipu|chatglm/.test(model)) return 'glm'
   return AGENT_BRANDS[row.agent] ?? 'unknown'
 }
 

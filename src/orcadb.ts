@@ -71,7 +71,7 @@ export function toSessions(rows: readonly Row[]): OrcaSession[] {
   return sessions
 }
 
-async function queryBuiltin(file: string): Promise<Row[]> {
+async function queryBuiltin(file: string, sql: string): Promise<Row[]> {
   // Модуль есть не в каждой сборке Node, поэтому имя собирается в рантайме.
   const name = 'node:sqlite'
   const sqlite = (await import(name)) as {
@@ -82,17 +82,17 @@ async function queryBuiltin(file: string): Promise<Row[]> {
   }
   const db = new sqlite.DatabaseSync(file, { readOnly: true })
   try {
-    return db.prepare(QUERY).all()
+    return db.prepare(sql).all()
   } finally {
     db.close()
   }
 }
 
-function queryCli(file: string): Promise<Row[]> {
+function queryCli(file: string, sql: string): Promise<Row[]> {
   return new Promise((resolve, reject) => {
     execFile(
       process.platform === 'darwin' ? '/usr/bin/sqlite3' : 'sqlite3',
-      ['-readonly', '-json', file, QUERY],
+      ['-readonly', '-json', file, sql],
       { maxBuffer: 16 * 1024 * 1024, timeout: 5000 },
       (error, stdout) => {
         if (error) return reject(error)
@@ -109,11 +109,14 @@ function queryCli(file: string): Promise<Row[]> {
 /** Открытые чаты из базы Orca; бросает ошибку, если базу не удалось прочитать. */
 export async function readOrcaSessions(file = defaultOrcaDbPath()): Promise<OrcaSession[]> {
   if (!fs.existsSync(file)) throw new Error('база сессий Orca не найдена')
-  let rows: Row[]
+  return toSessions(await querySqlite(file, QUERY))
+}
+
+/** Запрос к базе SQLite только на чтение: встроенным модулем Node, а без него — через sqlite3. */
+export async function querySqlite(file: string, sql: string): Promise<Row[]> {
   try {
-    rows = await queryBuiltin(file)
+    return await queryBuiltin(file, sql)
   } catch {
-    rows = await queryCli(file)
+    return await queryCli(file, sql)
   }
-  return toSessions(rows)
 }

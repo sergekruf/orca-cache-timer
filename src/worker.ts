@@ -1,16 +1,35 @@
-// Воркер панели «Кэш сессий»: собирает список сессий и читает их логи. Ничего не пишет:
-// ни в логи агентов, ни в настройки Orca.
+// Воркер панели «Кэш сессий»: собирает список сессий и читает их логи. В логи агентов и базу
+// Orca ничего не пишет; единственное, что он меняет в Orca, — отметку «не прочитано» у
+// пространства, когда её ставят или снимают из панели.
 import type { OrcaWorkerApi } from 'orca/worker'
+import { activeTabOf, sessionOfTab, TabsReader } from './active'
+import { openBotChat, setWorkspaceUnread } from './botcli'
+import { LoadTracker } from './load'
 import { LogReader, type CacheInfo } from './logs'
 import { readOrcaSessions, type OrcaSession } from './orcadb'
-import type { AgentState, SessionRow, SessionsSnapshot } from './protocol'
+import { readRemote, readRemoteTargets, type RemoteResult, type RemoteTarget } from './remote'
+import type { AgentState, CurrentChat, SessionRow, SessionsSnapshot } from './protocol'
 
 /** Логи перечитываются не чаще этого. */
 export const MIN_READ_INTERVAL = 10_000
 /** Список рабочих пространств и их агентов обновляется не чаще этого. */
 const HOST_SWEEP_INTERVAL = 60_000
+/** Логи на удалённых серверах читаются по SSH не чаще этого. */
+export const REMOTE_INTERVAL = 30_000
+/** Список удалённых серверов перечитывается из профиля Orca не чаще этого. */
+const TARGETS_INTERVAL = 5 * 60_000
 
-type Workspace = { id: string; name: string; project: string | null; path: string }
+type Workspace = {
+  id: string
+  name: string
+  project: string | null
+  path: string
+  hostId: string | null
+  /** Папка бота Orca (`~/.orca/bots/<бот>`). */
+  bot: boolean
+  /** Отметка Orca «не прочитано» (host API 1.7, `includeStatus`); null — Orca не сообщила. */
+  unread: boolean | null
+}
 type LiveState = { state: AgentState; at: number }
 type HostAgent = {
   terminalId: string | null
@@ -26,6 +45,16 @@ type HostAgent = {
 export type WorkerDeps = {
   logs?: Pick<LogReader, 'read'>
   readSessions?: () => Promise<OrcaSession[]>
+  readTargets?: () => Promise<RemoteTarget[]>
+  readRemote?: (target: RemoteTarget) => Promise<RemoteResult>
+  /** Открыть чат бота во вкладке (`orca bot chats open`); бросает ошибку с причиной. */
+  openBotChat?: (bot: string, chatId: string) => Promise<void>
+  /** Отметка «не прочитано» у пространства (`orca worktree set --unread|--read`). */
+  setWorkspaceUnread?: (workspaceId: string, unread: boolean) => Promise<void>
+  /** Активные вкладки из профиля Orca. */
+  tabs?: Pick<TabsReader, 'read'>
+  /** Пауза между проверками, переключился ли чат. */
+  sleep?: (ms: number) => Promise<void>
   now?: () => number
 }
 let deps: WorkerDeps = {}
@@ -37,16 +66,130 @@ const message = (error: unknown): string => (error instanceof Error ? error.mess
 const code = (error: unknown): string | null =>
   typeof (error as { code?: unknown })?.code === 'string' ? (error as { code: string }).code : null
 
+/** Папка бота Orca: `~/.orca/bots/<бот>` (на Windows с обратными слешами). */
+export const isBotFolder = (kind: string, folder: string): boolean =>
+  kind === 'folder' && /[\\/]\.orca[\\/]bots[\\/][^\\/]+[\\/]?$/.test(folder)
+
 /** `structured-agent-session-<id сессии Orca>:<вкладка>` → id сессии Orca. */
 export function chatIdFromPaneKey(paneKey: string): string | null {
   return /^structured-agent-session-([0-9a-f-]{36}):/.exec(paneKey)?.[1] ?? null
 }
 
+/**
+ * Пометка «не прочитано», поставленная из панели. `orca: true` — Orca пометила и пространство,
+ * тогда пометка живёт, пока Orca его не прочитает. Хранится в хранилище плагина.
+ */
+export type Mark = { at: number; workspaceId: string | null; orca: boolean }
+export const MARKS_KEY = 'unread.marks'
+
+export function parseMarks(value: unknown): Record<string, Mark> {
+  const marks: Record<string, Mark> = {}
+  if (!value || typeof value !== 'object') return marks
+  for (const [id, raw] of Object.entries(value as Record<string, unknown>)) {
+    const mark = raw as Partial<Mark> | null
+    if (typeof mark?.at !== 'number') continue
+    marks[id] = {
+      at: mark.at,
+      workspaceId: typeof mark.workspaceId === 'string' ? mark.workspaceId : null,
+      orca: mark.orca === true
+    }
+  }
+  return marks
+}
+
+/** Пространство, которое можно пометить через Orca: своё у сессии и на этом компьютере. */
+export const orcaSpace = (row: SessionRow): string | null =>
+  row.workspaceId && !row.bot && !row.host ? row.workspaceId : null
+
+/**
+ * Расставляет `unread` по строкам (уже отсортированным, свежие сверху). Пометка из панели —
+ * на своей строке. Отметку Orca у пространства несут его строки с такой пометкой, а без них —
+ * самый свежий чат пространства: Orca помечает пространство целиком, а не вкладку.
+ */
+export function applyUnread(rows: SessionRow[], unreadSpaces: Set<string>, marks: Record<string, Mark>): void {
+  const claimed = new Set<string>()
+  for (const row of rows) {
+    const mark = marks[row.id]
+    if (mark?.orca && row.workspaceId) claimed.add(row.workspaceId)
+  }
+  for (const row of rows) {
+    const mark = marks[row.id]
+    if (mark) {
+      row.unread = mark.orca ? 'orca' : 'panel'
+    } else if (row.workspaceId && unreadSpaces.has(row.workspaceId) && !claimed.has(row.workspaceId)) {
+      row.unread = 'orca'
+      claimed.add(row.workspaceId)
+    } else {
+      row.unread = null
+    }
+  }
+}
+
+/**
+ * Какие пометки снять: в чате с тех пор был ответ, или Orca прочитала помеченное ею пространство
+ * (его открыли в Orca). `statusAt` — когда получены отметки Orca: пометку свежее них не трогаем.
+ */
+export function staleMarks(
+  marks: Record<string, Mark>,
+  rows: SessionRow[],
+  spaces: Map<string, boolean | null>,
+  statusAt: number
+): string[] {
+  const byId = new Map(rows.map((row) => [row.id, row]))
+  const stale: string[] = []
+  for (const [id, mark] of Object.entries(marks)) {
+    const row = byId.get(id)
+    if (row?.lastAt != null && row.lastAt > mark.at) stale.push(id)
+    else if (mark.orca && mark.workspaceId && spaces.get(mark.workspaceId) === false && statusAt > mark.at + MARK_GRACE)
+      stale.push(id)
+  }
+  return stale
+}
+/** Сколько ждать, пока Orca применит отметку, прежде чем верить её «прочитано». */
+const MARK_GRACE = 2000
+/**
+ * Сколько событие `workspace.changed` главнее профиля Orca: оно приходит сразу, а профиль
+ * Orca записывает через 1–2 с после переключения.
+ */
+export const FOCUS_TRUST = 4000
+/** Сколько раз и как часто проверять, что чат открылся: профиль Orca отстаёт на 1–2 с. */
+const OPEN_CHECKS = 16
+const OPEN_CHECK_INTERVAL = 250
+
 export default function activate(orca: OrcaWorkerApi): void {
   const logs = deps.logs ?? new LogReader()
   const readSessions = deps.readSessions ?? (() => readOrcaSessions())
   const now = deps.now ?? (() => Date.now())
+  const readTargets = deps.readTargets ?? (() => readRemoteTargets())
+  const fetchRemote = deps.readRemote ?? readRemote
+  const openChat = deps.openBotChat ?? openBotChat
+  const setUnread = deps.setWorkspaceUnread ?? ((id: string, unread: boolean) => setWorkspaceUnread(id, unread))
+  const tabs = deps.tabs ?? new TabsReader()
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
+  /** Последнее пространство в фокусе по событию `workspace.changed`. */
+  let focus: { id: string | null; at: number } | null = null
+  let marks: Record<string, Mark> = {}
+  const marksLoaded = orca.storage
+    .get(MARKS_KEY)
+    .then((value) => {
+      marks = parseMarks(value)
+    })
+    .catch(() => {
+      // Хранилище недоступно: пометки живут до перезапуска воркера.
+    })
+  const saveMarks = (): void => {
+    orca.storage.set(MARKS_KEY, marks).catch(() => {
+      // Не сохранилось — пометки живут до перезапуска воркера.
+    })
+  }
+  /** Когда получены отметки Orca «не прочитано». */
+  let statusAt = -Infinity
+  /** Id чатов ботов из базы Orca: их открывает `orca bot chats open`. */
+  const botChats = new Set<string>()
+  /** Id чатов Orca на этом компьютере (не терминалов): их вкладка видна в профиле Orca. */
+  const localChats = new Set<string>()
 
+  const tracker = new LoadTracker()
   let snapshot: SessionsSnapshot | null = null
   let building: Promise<SessionsSnapshot> | null = null
   let workspaces: Workspace[] = []
@@ -54,6 +197,46 @@ export default function activate(orca: OrcaWorkerApi): void {
   let sweptAt = -Infinity
   /** Последний статус по id сессии Orca, id сессии агента и id терминала. */
   const live = new Map<string, LiveState>()
+  let targets: RemoteTarget[] = []
+  let targetsAt = -Infinity
+  let targetsError: string | null = null
+  /** Последний ответ каждого удалённого сервера и когда его спрашивали. */
+  const remote = new Map<string, { at: number; result: RemoteResult | null; busy: boolean }>()
+
+  /**
+   * Удалённые серверы читаются в фоне: SSH медленнее локального диска, и снимок их не ждёт.
+   * Когда ответ приходит, панели говорят обновиться.
+   */
+  async function refreshRemote(at: number): Promise<void> {
+    if (at - targetsAt >= TARGETS_INTERVAL) {
+      targetsAt = at
+      try {
+        targets = await readTargets()
+        targetsError = null
+      } catch (error) {
+        targetsError = `Список удалённых серверов Orca не прочитан: ${message(error)}`
+      }
+    }
+    for (const target of targets) {
+      const known = remote.get(target.environmentId)
+      if (known && (known.busy || at - known.at < REMOTE_INTERVAL)) continue
+      const entry = { at, result: known?.result ?? null, busy: true }
+      remote.set(target.environmentId, entry)
+      void fetchRemote(target)
+        .then((result) => {
+          entry.result = result
+        })
+        .catch((error) => {
+          entry.result = { sessions: [], warning: `Сервер «${target.name}»: ${message(error)}` }
+        })
+        .finally(() => {
+          entry.busy = false
+          // Следующий снимок соберётся заново, а не вернёт кэш без этих строк.
+          if (snapshot) snapshot = { ...snapshot, nextReadAt: 0 }
+          orca.panels.post('sessions.stale', { at: now() })
+        })
+    }
+  }
 
   const remember = (keys: (string | null | undefined)[], state: LiveState): void => {
     for (const key of keys) {
@@ -63,19 +246,28 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  async function sweepHost(warnings: string[]): Promise<void> {
+  /** Список пространств с отметками «не прочитано»: один вызов, поэтому на каждом снимке. */
+  async function listWorkspaces(warnings: string[]): Promise<boolean> {
     try {
-      const listed = await orca.host.call('workspace.list')
+      const listed = await orca.host.call('workspace.list', { includeStatus: true })
       workspaces = listed.workspaces.map((w) => ({
         id: w.id,
         name: w.name,
         project: w.project ?? null,
-        path: w.path
+        path: w.path,
+        hostId: w.hostId ?? null,
+        bot: isBotFolder(w.kind, w.path),
+        unread: w.status ? w.status.unread : null
       }))
+      statusAt = now()
+      return true
     } catch (error) {
       warnings.push(`Список рабочих пространств недоступен: ${message(error)}`)
-      return
+      return false
     }
+  }
+
+  async function sweepHost(): Promise<void> {
     const agents: HostAgent[] = []
     for (const workspace of workspaces) {
       try {
@@ -122,15 +314,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     ttlMs: info.ttlMs,
     lastAt: info.lastAt,
     cachedTokens: info.cachedTokens,
-    note: info.note
+    note: info.note,
+    host: null,
+    bot: workspace?.bot ? workspace.name : null
   })
 
   async function build(): Promise<SessionsSnapshot> {
     const warnings: string[] = []
     const startedAt = now()
-    if (startedAt - sweptAt >= HOST_SWEEP_INTERVAL) {
+    await marksLoaded
+    const listed = await listWorkspaces(warnings)
+    if (listed && startedAt - sweptAt >= HOST_SWEEP_INTERVAL) {
       sweptAt = startedAt
-      await sweepHost(warnings)
+      await sweepHost()
     }
 
     let chats: OrcaSession[] = []
@@ -140,6 +336,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       warnings.push(`База сессий Orca недоступна, модели чатов неизвестны: ${message(error)}`)
     }
 
+    botChats.clear()
+    localChats.clear()
     const rows: { row: SessionRow; sortAt: number }[] = []
     // Id, по которым строка уже есть: id чата, id сессии агента, id терминала.
     const seen = new Set<string>()
@@ -164,6 +362,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       const byNative = chat.nativeId ? live.get(chat.nativeId) : undefined
       const state = (byChat && byNative ? (byNative.at > byChat.at ? byNative : byChat) : (byChat ?? byNative)) ?? null
       const workspace = findWorkspace(chat.workspaceId) ?? agent?.workspace ?? null
+      if (workspace?.bot) botChats.add(chat.sessionId)
+      localChats.add(chat.sessionId)
       rows.push({
         row: toRow(
           {
@@ -179,6 +379,47 @@ export default function activate(orca: OrcaWorkerApi): void {
         ),
         sortAt: info.lastAt ?? chat.updatedAt ?? 0
       })
+    }
+
+    // Сессии на удалённых серверах Orca.
+    await refreshRemote(startedAt)
+    if (targetsError) warnings.push(targetsError)
+    for (const target of targets) {
+      const result = remote.get(target.environmentId)?.result
+      if (!result) continue
+      if (result.warning) warnings.push(result.warning)
+      const hostId = `runtime:${target.environmentId}`
+      for (const session of result.sessions) {
+        if (seen.has(session.sessionId)) continue
+        seen.add(session.sessionId)
+        if (session.nativeId) seen.add(session.nativeId)
+        // Открыть можно, только если Orca отдаёт это пространство плагину.
+        const workspace =
+          (session.folder &&
+            workspaces.find((w) => w.path === session.folder && w.hostId === hostId)) ||
+          null
+        const known = live.get(session.sessionId)
+        rows.push({
+          row: {
+            ...toRow(
+              {
+                id: session.sessionId,
+                title: session.title ?? 'Без названия',
+                agent: session.agent,
+                terminalId: null
+              },
+              workspace,
+              session.info,
+              null,
+              known ?? (session.state ? { state: session.state, at: 0 } : null)
+            ),
+            project: session.project ?? workspace?.project ?? null,
+            workspace: session.workspace ?? workspace?.name ?? null,
+            host: target.host
+          },
+          sortAt: session.info.lastAt ?? session.updatedAt ?? 0
+        })
+      }
     }
 
     // Агенты, которых нет в базе чатов (запущены в терминале).
@@ -217,11 +458,21 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     rows.sort((a, b) => b.sortAt - a.sortAt)
     const readAt = now()
+    const list = rows.map((r) => r.row)
+    const spaces = new Map(workspaces.map((w) => [w.id, w.unread]))
+    const stale = staleMarks(marks, list, spaces, statusAt)
+    if (stale.length > 0) {
+      for (const id of stale) delete marks[id]
+      saveMarks()
+    }
+    applyUnread(list, new Set(workspaces.filter((w) => w.unread).map((w) => w.id)), marks)
+    tracker.observe(readAt, list)
     return {
-      rows: rows.map((r) => r.row),
+      rows: list,
       readAt,
       nextReadAt: readAt + MIN_READ_INTERVAL,
-      warnings
+      warnings,
+      load: tracker.load(readAt)
     }
   }
 
@@ -235,25 +486,161 @@ export default function activate(orca: OrcaWorkerApi): void {
     return building
   })
 
+  /** Следующий запрос панели соберёт снимок заново: отметки поменялись. */
+  const invalidate = (): void => {
+    if (snapshot) snapshot = { ...snapshot, nextReadAt: 0 }
+  }
+
+  /**
+   * Чат открыт из панели: пометка снимается, как в Orca при открытии. Отметку Orca у пространства
+   * снимаем явно: чат бота открывает CLI, и Orca может не счесть папку просмотренной.
+   */
+  async function markOpened(row: SessionRow): Promise<void> {
+    if (marks[row.id]) {
+      delete marks[row.id]
+      saveMarks()
+    }
+    if (row.unread === 'orca' && row.workspaceId && !row.host) {
+      await setUnread(row.workspaceId, false).catch(() => {
+        // Не снялась — Orca снимет сама, когда пространство откроют в ней.
+      })
+    }
+    invalidate()
+  }
+
+  /** Открыт ли чат на самом деле: null — да, иначе что сказать в панели. */
+  async function chatFailure(row: SessionRow): Promise<string | null> {
+    try {
+      for (let check = 0; check < OPEN_CHECKS; check++) {
+        if (check > 0) await sleep(OPEN_CHECK_INTERVAL)
+        if ((await currentChat())?.sessionId === row.id) return null
+      }
+    } catch {
+      return 'пространство открыто, но какой чат в нём показан, узнать не удалось'
+    }
+    return `пространство открыто, но на другой вкладке. Выберите «${row.title}» во вкладках или слева в проектах`
+  }
+
   orca.panels.handle('sessions.open', async ({ id }) => {
     const row = snapshot?.rows.find((r) => r.id === id)
+    if (row?.bot && botChats.has(row.id)) {
+      try {
+        await openChat(row.bot, row.id)
+        await markOpened(row)
+        return { opened: true }
+      } catch (error) {
+        return { opened: false, reason: message(error) }
+      }
+    }
     if (!row?.workspaceId) return { opened: false, reason: 'Рабочее пространство не найдено' }
     try {
       await orca.host.call('workspace.open', { workspaceId: row.workspaceId })
       if (row.terminalId && orca.host.has('terminal.focus')) {
-        await orca.host.call('terminal.focus', { terminalId: row.terminalId })
+        const { focused } = await orca.host.call('terminal.focus', { terminalId: row.terminalId })
+        if (!focused) return { opened: false, reason: 'Orca не показала терминал этой сессии' }
+      } else if (localChats.has(row.id)) {
+        // `workspace.open` показывает пространство на той вкладке, что была в нём последней.
+        const failure = await chatFailure(row)
+        if (failure) return { opened: false, reason: failure }
       }
+      await markOpened(row)
       return { opened: true }
     } catch (error) {
       return { opened: false, reason: message(error) }
     }
   })
 
+  orca.panels.handle('sessions.mark', async ({ ids, unread }) => {
+    await marksLoaded
+    const at = now()
+    const rows = ids
+      .map((id) => snapshot?.rows.find((r) => r.id === id))
+      .filter((row): row is SessionRow => Boolean(row))
+    const failures: string[] = []
+    if (unread) {
+      for (const row of rows) {
+        const space = orcaSpace(row)
+        let viaOrca = false
+        if (space) {
+          try {
+            await setUnread(space, true)
+            viaOrca = true
+          } catch (error) {
+            failures.push(`Orca не пометила пространство (${message(error)}), пометка только в панели`)
+          }
+        }
+        marks[row.id] = { at, workspaceId: row.workspaceId, orca: viaOrca }
+      }
+    } else {
+      const spaces = new Set<string>()
+      for (const row of rows) {
+        delete marks[row.id]
+        if (row.unread === 'orca' && row.workspaceId && !row.host) spaces.add(row.workspaceId)
+      }
+      for (const space of spaces) {
+        // Другой чат этого пространства ещё помечен через Orca — отметку пространства не снимаем.
+        if (Object.values(marks).some((mark) => mark.orca && mark.workspaceId === space)) continue
+        try {
+          await setUnread(space, false)
+        } catch (error) {
+          failures.push(`Orca не сняла отметку: ${message(error)}`)
+        }
+      }
+    }
+    saveMarks()
+    invalidate()
+    return failures.length > 0 ? { ok: unread, reason: failures[0] } : { ok: true }
+  })
+
+  /**
+   * Открытый сейчас чат. Пространство — из профиля Orca, а сразу после переключения — из события
+   * `workspace.changed`; вкладка — активная вкладка активной группы этого пространства в профиле.
+   */
+  async function currentChat(): Promise<CurrentChat | null> {
+    const { state, view } = await tabs.read()
+    // Настройки и другие экраны без вкладок: чат не открыт.
+    if (view !== null && view !== 'terminal') return null
+    let key = state.activeWorktreeId
+    if (focus && now() - focus.at < FOCUS_TRUST) {
+      // Незнакомое пространство в событии — верим профилю, а не гасим подсветку.
+      const focused = focus.id ? findWorkspace(focus.id) : null
+      if (focused && focused.id !== findWorkspace(key)?.id) {
+        key = Object.keys(state.groups).find((k) => findWorkspace(k)?.id === focused.id) ?? focus.id
+      }
+    }
+    if (!key) return null
+    return { workspaceId: findWorkspace(key)?.id ?? null, sessionId: sessionOfTab(activeTabOf(state, key), state.chats) }
+  }
+
+  orca.panels.handle('sessions.current', async () => {
+    try {
+      return await currentChat()
+    } catch {
+      // Профиль Orca не прочитан: подсветки нет, список работает как раньше.
+      return null
+    }
+  })
+
+  orca.events.on('workspace.changed', (event) => {
+    focus = { id: event.context?.workspaceId ?? null, at: now() }
+    orca.panels.post('sessions.focus', { at: focus.at })
+  })
+
   orca.events.on('agent.status.changed', (event) => {
-    remember([chatIdFromPaneKey(event.paneKey), event.sessionId, event.terminalId], {
+    const keys = [chatIdFromPaneKey(event.paneKey), event.sessionId, event.terminalId]
+    remember(keys, {
       state: event.state,
       at: event.receivedAt
     })
+    // Агент снова заработал после пометки — это новая активность: пометка из панели снимается.
+    if (event.state === 'working') {
+      const hit = keys.filter((key): key is string => Boolean(key && marks[key] && marks[key].at < event.receivedAt))
+      for (const key of hit) delete marks[key]
+      if (hit.length > 0) {
+        saveMarks()
+        invalidate()
+      }
+    }
     // Панель сама решит, когда спросить снимок: раньше nextReadAt логи не перечитаются.
     orca.panels.post('sessions.stale', { at: event.receivedAt })
   })

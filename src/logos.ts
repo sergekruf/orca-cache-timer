@@ -15,6 +15,22 @@ export const LOGOS: Record<Brand, string> = {
   deepseek: svg(
     '<path fill="#4D6BFE" d="M2.2 9.6c.2 4.9 3.9 8.9 9 8.9 2.5 0 4.6-.9 6.1-2.5l2.2 1.3c.5.3 1.1-.2.9-.8l-.8-2.6c.6-1.2.9-2.5.9-3.9 1.3-.5 2.3-1.7 2.6-3.2.1-.5-.4-.9-.9-.7-1 .5-2.1.6-3.1.2-.6-.9-1.7-1.4-2.8-1.2.5.5.8 1.2.8 1.9-1.5-1-3.3-1.3-5-.7-2.2.8-3.6 2.9-3.3 5.2.3 2.2 2.2 3.8 4.4 3.8 1.3 0 2.5-.6 3.3-1.6-1.3.5-2.8.3-3.8-.7-1.3-1.3-1.2-3.4.2-4.6-2.7.4-4.3 3.3-3.2 5.8-2.7-.8-4.6-3.3-4.8-6.1-.9.3-1.9.2-2.7-.3z"/><circle cx="15.3" cy="10.2" r="1" fill="#4D6BFE"/>'
   ),
+  // Четырёхлучевая звезда в цветах Gemini.
+  gemini: svg(
+    '<defs><linearGradient id="gem" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4285F4"/><stop offset="1" stop-color="#9B72CB"/></linearGradient></defs><path fill="url(#gem)" d="M12 1c.6 5.6 4.4 9.4 11 11-6.6 1.6-10.4 5.4-11 11-.6-5.6-4.4-9.4-11-11 6.6-1.6 10.4-5.4 11-11z"/>'
+  ),
+  kimi: svg(
+    '<rect width="24" height="24" rx="6" fill="currentColor"/><path d="M7 6v12M7 12l7-6M9.5 10.2 15 18" stroke="var(--orca-background, #fff)" stroke-width="2.4" stroke-linecap="round" fill="none"/><circle cx="18.2" cy="6.4" r="1.6" fill="#1783FF"/>'
+  ),
+  minimax: svg(
+    '<path d="M2 15V9M6.5 19V5M11 15V9M15.5 19V5M20 15V9" stroke="#E2167E" stroke-width="2.6" stroke-linecap="round" fill="none"/>'
+  ),
+  qwen: svg(
+    '<path fill="#615CED" d="M12 2 21 7v10l-9 5-9-5V7zm0 4.2L6.6 9.3v5.4l5.4 3.1 5.4-3.1V9.3z"/>'
+  ),
+  glm: svg(
+    '<circle cx="12" cy="12" r="10" fill="#3859FF"/><path d="M7.5 8h9l-9 8h9" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>'
+  ),
   unknown: svg(
     '<circle cx="12" cy="12" r="9"/><path d="M9.5 9.6a2.6 2.6 0 1 1 3.7 2.4c-.8.4-1.2.9-1.2 1.8"/><circle cx="12" cy="17" r=".6" fill="currentColor"/>',
     'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" opacity=".55"'
@@ -25,5 +41,10 @@ export const BRAND_NAMES: Record<Brand, string> = {
   claude: 'Claude',
   openai: 'OpenAI',
   deepseek: 'DeepSeek',
+  gemini: 'Gemini',
+  kimi: 'Kimi',
+  minimax: 'MiniMax',
+  qwen: 'Qwen',
+  glm: 'GLM',
   unknown: 'модель неизвестна'
 }

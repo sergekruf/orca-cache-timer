@@ -65,7 +65,7 @@ h1 { font-size: 104px; }
 .agents { font-size: 23px; }
 ''', f'''<div class="stage"><div class="glow"></div>
 <div class="text"><div class="eyebrow">Плагин для Orca</div><h1>Кэш<br>сессий</h1>
-<p class="lead">Сколько ещё жив кэш промпта у&nbsp;каждой агентной сессии&nbsp;— таймер в&nbsp;боковой панели.</p>
+<p class="lead">Сколько ещё жив кэш промпта у&nbsp;каждой агентной сессии, какие чаты не&nbsp;прочитаны и&nbsp;кто отвечает сейчас.</p>
 <div class="agents"><b>Claude</b> · <b>Codex</b> · <b>DeepSeek</b></div></div>
 {frame(500, 1.36)}</div>''')
 
@@ -76,16 +76,20 @@ h1 { font-size: 50px; margin-bottom: 14px; }
 .lead { font-size: 21px; margin: 0 0 34px; }
 ul { display: grid; gap: 20px; font-size: 18px; }
 .k { width: 92px; }
+.new { padding: 1px 8px; font-size: 14px; font-weight: 700; color: #fff; background: #a371f7; border-radius: 999px; }
+.here { display: inline-block; width: 26px; height: 17px; border-radius: 4px; box-shadow: inset 0 0 0 2px #e8eaed; }
 ''', f'''<div class="stage"><div class="glow"></div>
 <div class="text"><h1>Все сессии —<br>в&nbsp;одной панели</h1>
-<p class="lead">Тёплые сверху, остывшие ниже. Одна сессия&nbsp;— одна строка.</p>
+<p class="lead">Тёплые сверху, остывшие ниже, чаты бота&nbsp;— под его карточкой.</p>
 <ul>
 <li><span class="k ok">59:40</span><span><b>Кэш жив.</b> Следующий запрос прочитает контекст из&nbsp;кэша&nbsp;— дёшево и&nbsp;быстро.</span></li>
 <li><span class="k warn">00:40</span><span><b>Почти истёк.</b> Ответьте сейчас, чтобы не&nbsp;платить за&nbsp;контекст заново.</span></li>
 <li><span class="k cold">остыл</span><span><b>Кэш сброшен.</b> Весь контекст будет записан в&nbsp;кэш заново.</span></li>
 <li><span class="k ok">≈ 07:00</span><span><b>Codex</b>&nbsp;— оценка, <b>DeepSeek</b>&nbsp;— кэш на&nbsp;диске, живёт часами.</span></li>
+<li><span class="k"><span class="new">новое</span></span><span><b>Не&nbsp;прочитано.</b> Агент закончил, пока вы не&nbsp;смотрели. Пометить можно и&nbsp;вручную.</span></li>
+<li><span class="k"><span class="here"></span></span><span><b>Открыт сейчас.</b> Рамка показывает, какой чат на&nbsp;экране Orca.</span></li>
 </ul></div>
-{frame(500, 1.02)}</div>''')
+{frame(500, 1.08)}</div>''')
 
 # Скриншот 2: три строки крупно.
 shot_row = page('''
@@ -98,7 +102,7 @@ li { flex-direction: column; gap: 6px; padding-top: 14px; border-top: 1px solid 
 .k { text-align: left; font-size: 19px; }
 ''', f'''<div class="stage"><div class="glow"></div>
 <div class="text"><h1>Что видно в&nbsp;строке сессии</h1>
-<p class="lead">Проект и&nbsp;чат, модель, таймер до&nbsp;сброса кэша и&nbsp;полоса остатка.</p></div>
+<p class="lead">Проект и&nbsp;чат, модель, таймер до&nbsp;сброса кэша, полоса остатка и&nbsp;отметка «новое».</p></div>
 {frame(520, 1.5)}
 <ul>
 <li><span class="k ok">59:40</span><span>Сколько осталось до&nbsp;сброса кэша промпта</span></li>
@@ -110,6 +114,8 @@ const root = document.getElementById('panel').shadowRoot;
 const keep = new Set(['a', 'c', 'f']);
 root.querySelectorAll('.session').forEach((el) => { if (!keep.has(el.dataset.id)) el.remove(); });
 root.querySelector('details')?.remove();
+root.querySelectorAll('.group, #brands').forEach((el) => el.remove());
+root.getElementById('unread').textContent = 'непрочитанных 1';
 root.getElementById('warm').textContent = 'тёплых 2 из 3';
 ''')
 

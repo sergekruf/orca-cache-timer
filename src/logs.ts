@@ -107,6 +107,11 @@ function claudeInfo(file: string): CacheInfo {
     scan = scanClaude(readTailLines(file, want))
     if ((scan.found && scan.ttlMs !== null) || want >= size) break
   }
+  return claudeInfoFromScan(scan)
+}
+
+/** Данные кэша Claude по результату `scanClaude`. */
+export function claudeInfoFromScan(scan: ClaudeScan | null): CacheInfo {
   if (!scan || !scan.found) return unknown('в логе ещё нет ответов модели')
   if (scan.cachedTokens === 0) {
     return { ...unknown('последний ответ не использовал кэш', scan.model), lastAt: scan.lastAt }
@@ -196,6 +201,19 @@ export function scanDsh(lines: readonly string[]): CacheInfo | null {
   if (lastAt === null && model === null) return null
   return { model, cache: 'hours', ttlMs: null, lastAt, cachedTokens: cached, note: null }
 }
+
+/**
+ * Данные кэша по уже прочитанным строкам лога: так разбираются логи с удалённого сервера,
+ * откуда приходят только нужные строки.
+ */
+export function infoFromLines(agent: string, lines: readonly string[]): CacheInfo {
+  if (agent === 'claude') return claudeInfoFromScan(scanClaude(lines))
+  if (agent === 'codex') return scanCodex(lines) ?? unknown('в логе нет данных о токенах')
+  if (agent === 'dsh') return scanDsh(lines) ?? unknown('в логе нет данных о токенах')
+  return unknown('логи этого агента не поддерживаются')
+}
+
+export const unknownInfo = unknown
 
 // ---------- файлы ----------
 

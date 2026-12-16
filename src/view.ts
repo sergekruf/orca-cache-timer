@@ -1,7 +1,7 @@
 // Разметка панели. Чистые функции от снимка и времени: их проверяют тесты без браузера.
-import { agentLabel, brand, cacheLine, headLine, remaining, type CacheLine } from './format'
+import { agentLabel, brand, BRANDS, cacheLine, headLine, remaining, type Brand, type CacheLine } from './format'
 import { BRAND_NAMES, LOGOS } from './logos'
-import type { SessionRow, SessionsSnapshot } from './protocol'
+import type { CurrentChat, SessionRow, SessionsSnapshot } from './protocol'
 
 const DAY = 24 * 60 * 60 * 1000
 
@@ -26,36 +26,252 @@ export const tick = (row: SessionRow, now: number): Tick => ({
   fraction: fraction(row, now)
 })
 
+/**
+ * Точка — статус агента, который Orca сообщает прямо сейчас, а не свежесть кэша: синяя, пока
+ * агент отвечает, жёлтая, пока ждёт вас. Агент закончил ответ — точки нет, хотя таймер кэша
+ * ещё идёт. Правило подписано в легенде под заголовком.
+ */
 const STATES: Record<string, { cls: string; text: string } | undefined> = {
-  working: { cls: 'working', text: 'работает' },
+  working: { cls: 'working', text: 'отвечает сейчас' },
   blocked: { cls: 'waiting', text: 'ждёт вас' },
   waiting: { cls: 'waiting', text: 'ждёт вас' }
 }
 
-export function sessionHtml(row: SessionRow, now: number): string {
+/** Подсказки к значку «новое»: откуда отметка. */
+const UNREAD_TITLES = {
+  orca: 'Не прочитано: агент закончил, пока вы не смотрели, или пометка поставлена вручную. Отметка Orca — пространство жирное и в сайдбаре',
+  panel: 'Помечено непрочитанным в этой панели: Orca не умеет помечать отдельный чат. Снимется, когда откроете чат отсюда или в нём будет новый ответ'
+} as const
+
+const unreadBadge = (title: string): string => `<span class="unread" title="${escape(title)}">новое</span>`
+
+const MAIL_ICON =
+  '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4h11v8h-11z"/><path d="M2.5 4.5 8 9l5.5-4.5"/></svg>'
+
+/** Кнопка пометки на карточке: «Пометить непрочитанным» или «Пометить прочитанным». */
+function markHtml(unread: boolean, attrs: string): string {
+  const label = unread ? 'Пометить прочитанным' : 'Пометить непрочитанным'
+  return `<span class="mark${unread ? ' on' : ''}" role="button" ${attrs} title="${label}" aria-label="${label}">${MAIL_ICON}</span>`
+}
+
+/** Почему строку нельзя нажать; null — можно. */
+function closedReason(row: SessionRow): string | null {
+  if (row.bot) return null
+  if (!row.workspaceId) return row.host ? `Сессия на сервере ${row.host}: откройте её в Orca вручную` : ''
+  return null
+}
+
+/**
+ * Где вы сейчас: `exact` — этот чат открыт в Orca; `space` — открыто его пространство, а какой
+ * чат в нём — неизвестно; `top` — то же, но это самый свежий чат пространства.
+ */
+export type Here = 'exact' | 'top' | 'space'
+
+const HERE_TITLES: Record<Here, string> = {
+  exact: 'Этот чат открыт в Orca сейчас',
+  top: 'Открыто пространство этого чата; какая вкладка в нём — неизвестно, это самый свежий чат пространства',
+  space: 'Открыто пространство этого чата; какая вкладка в нём — неизвестно'
+}
+
+/**
+ * Какие строки подсветить. Чат активной вкладки — точно; если активная вкладка не чат из списка
+ * (терминал, файл) или неизвестна — все чаты пространства в фокусе, самый свежий сильнее.
+ * `rows` отсортированы: свежие сверху.
+ */
+export function hereMap(rows: SessionRow[], current: CurrentChat | null | undefined): Map<string, Here> {
+  const map = new Map<string, Here>()
+  if (!current) return map
+  if (current.sessionId && rows.some((row) => row.id === current.sessionId)) {
+    map.set(current.sessionId, 'exact')
+    return map
+  }
+  if (!current.workspaceId) return map
+  for (const row of rows) {
+    if (row.workspaceId === current.workspaceId) map.set(row.id, map.size === 0 ? 'top' : 'space')
+  }
+  return map
+}
+
+/** Самая сильная подсветка среди строк (для свёрнутого бота и блока старых). */
+export function strongest(rows: SessionRow[], here: Map<string, Here>): Here | null {
+  let found: Here | null = null
+  for (const row of rows) {
+    const level = here.get(row.id)
+    if (level === 'exact') return level
+    if (level === 'top' || (level === 'space' && !found)) found = level
+  }
+  return found
+}
+
+const hereClass = (level: Here | null | undefined): string => (level ? ` here-${level}` : '')
+const hereAttrs = (level: Here | null | undefined): string => (level === 'exact' ? ' aria-current="true"' : '')
+
+export type CardOptions = {
+  /** Карточка в списке чатов бота: заголовок — название чата, имя бота уже на карточке выше. */
+  inGroup?: boolean
+  /** Подсказка на карточке: открывается или почему не открылась. */
+  hint?: Hint | null
+  /** Открыт ли этот чат в Orca сейчас. */
+  here?: Here | null
+}
+
+/** Подсказка на карточке: busy — идёт открытие, иначе — почему не открылось. */
+export type Hint = { text: string; busy?: boolean }
+
+export function sessionHtml(row: SessionRow, now: number, options: CardOptions = {}): string {
   const line = tick(row, now)
   const kind = brand(row)
   const state = row.state ? STATES[row.state] : undefined
-  const { head, chat, space } = headLine(row)
+  const named = options.inGroup ? { head: row.title, chat: null, space: null } : headLine(row)
+  const { head, chat } = named
+  // У проекта на сервере пространство обычно зовётся так же, как проект: второй раз не пишем.
+  const space = named.space === head ? null : named.space
+  // Адрес сервера не сжимается: иначе в узкой панели от него остаётся «сервер 1…».
+  const server = row.host ? `сервер ${row.host}` : null
+  const closed = closedReason(row)
   const model = row.model ?? 'модель неизвестна'
   const logoTitle = `${BRAND_NAMES[kind]} · агент ${agentLabel(row.agent)}`
+  const hint = options.hint ?? null
+  const unread = row.unread ?? null
   return (
-    `<button class="session" data-id="${escape(row.id)}"${row.workspaceId ? '' : ' disabled'}>` +
+    `<button class="session${options.inGroup ? ' sub' : ''}${unread ? ' is-unread' : ''}${hereClass(options.here)}" data-id="${escape(row.id)}"${closed === null ? '' : ' disabled'}${hereAttrs(options.here)}` +
+    (closed
+      ? ` title="${escape(closed)}"`
+      : options.here
+        ? ` title="${escape(HERE_TITLES[options.here])}"`
+        : row.bot
+          ? ` title="${escape(`Открыть чат «${row.title}» бота «${row.bot}»`)}"`
+          : '') +
+    `>` +
     `<span class="top">` +
     `<span class="brand" title="${escape(logoTitle)}">${LOGOS[kind]}</span>` +
     `<span class="title" title="${escape(head)}">${escape(head)}</span>` +
     (state
       ? `<span class="state ${state.cls}" title="${state.text}" role="img" aria-label="${state.text}"></span>`
       : '') +
+    (unread ? unreadBadge(UNREAD_TITLES[unread]) : '') +
+    markHtml(Boolean(unread), `data-mark="${escape(row.id)}"`) +
     `<span class="timer ${line.heat}">${escape(line.timer)}</span>` +
     `</span>` +
     (chat ? `<span class="chat" title="${escape(chat)}">${escape(chat)}</span>` : '') +
     `<span class="meta">` +
+    (row.bot && !options.inGroup ? `<span class="where">чат бота</span><span> · </span>` : '') +
     (space ? `<span class="place" title="${escape(space)}">${escape(space)}</span><span> · </span>` : '') +
+    (server ? `<span class="server">${escape(server)}</span><span> · </span>` : '') +
     `<span class="facts">${escape(model)} · <span class="detail">${escape(line.detail)}</span></span>` +
     `</span>` +
+    (hint ? `<span class="note${hint.busy ? ' busy' : ''}" role="status">${escape(hint.text)}</span>` : '') +
     `<span class="bar ${line.heat}" style="width:${(line.fraction * 100).toFixed(1)}%"></span>` +
     `</button>`
+  )
+}
+
+/** Склонение: 1 чат, 2 чата, 5 чатов. */
+export function plural(n: number, one: string, few: string, many: string): string {
+  const tens = n % 100
+  const units = n % 10
+  if (tens >= 11 && tens <= 14) return many
+  if (units === 1) return one
+  if (units >= 2 && units <= 4) return few
+  return many
+}
+
+/** Что на карточке бота меняется каждую секунду. */
+export type BotTick = Tick & { counts: string }
+
+/**
+ * Сводка по чатам бота: сколько тёплых и отвечают, таймер — ближайший к сбросу живой кэш,
+ * а без живого кэша — самый свежий чат.
+ */
+export function botTick(rows: SessionRow[], now: number): BotTick {
+  let nearest: SessionRow | null = null
+  let nearestLeft = Infinity
+  let warm = 0
+  let working = 0
+  for (const row of rows) {
+    if (row.state === 'working') working++
+    if (cacheLine(row, now).heat !== 'cold') warm++
+    const left = remaining(row, now)
+    if (left !== null && left > 0 && left < nearestLeft) {
+      nearest = row
+      nearestLeft = left
+    }
+  }
+  const shown = nearest ?? rows[0]
+  const line = tick(shown, now)
+  const counts =
+    `${rows.length} ${plural(rows.length, 'чат', 'чата', 'чатов')} · тёплых ${warm}` +
+    (working > 0 ? ` · ${plural(working, 'отвечает', 'отвечают', 'отвечают')} ${working}` : '')
+  return { ...line, counts }
+}
+
+export type BotGroup = { bot: string; rows: SessionRow[] }
+export type ListItem = { row: SessionRow } | BotGroup
+
+/** Чаты одного бота — одна карточка на месте его самого свежего чата. */
+export function groupBots(rows: SessionRow[]): ListItem[] {
+  const items: ListItem[] = []
+  const groups = new Map<string, BotGroup>()
+  for (const row of rows) {
+    if (!row.bot) {
+      items.push({ row })
+      continue
+    }
+    let group = groups.get(row.bot)
+    if (!group) {
+      group = { bot: row.bot, rows: [] }
+      groups.set(row.bot, group)
+      items.push(group)
+    }
+    group.rows.push(row)
+  }
+  return items
+}
+
+const BOT_ICON =
+  '<svg class="logo" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M7.25 1.5a.75.75 0 0 1 1.5 0V3h2.5A2.75 2.75 0 0 1 14 5.75v5.5A2.75 2.75 0 0 1 11.25 14h-6.5A2.75 2.75 0 0 1 2 11.25v-5.5A2.75 2.75 0 0 1 4.75 3h2.5zM6 7a1 1 0 1 0 0 2 1 1 0 0 0 0-2m4 0a1 1 0 1 0 0 2 1 1 0 0 0 0-2M6 10.5a.5.5 0 0 0 0 1h4a.5.5 0 0 0 0-1z"/></svg>'
+
+export function botHtml(
+  group: BotGroup,
+  now: number,
+  open: boolean,
+  hints: Record<string, Hint> = {},
+  here: Map<string, Here> = new Map()
+): string {
+  const line = botTick(group.rows, now)
+  // Свёрнутый бот: подсвечена его карточка. Раскрытый — сам чат под ней.
+  const level = open ? null : strongest(group.rows, here)
+  const working = group.rows.some((row) => row.state === 'working')
+  const unread = group.rows.filter((row) => row.unread).length
+  const action = open ? 'Свернуть' : 'Показать'
+  return (
+    `<div class="group${open ? ' open' : ''}" data-bot="${escape(group.bot)}">` +
+    `<button class="session botcard${unread ? ' is-unread' : ''}${hereClass(level)}" data-bot="${escape(group.bot)}" aria-expanded="${open}"` +
+    hereAttrs(level) +
+    ` title="${escape(`${action} чаты бота «${group.bot}»` + (level ? `. ${level === 'exact' ? 'Открыт сейчас один из его чатов' : 'Открыта папка бота'}` : ''))}">` +
+    `<span class="top">` +
+    `<span class="chev" aria-hidden="true"></span>` +
+    `<span class="brand">${BOT_ICON}</span>` +
+    `<span class="title" title="${escape(group.bot)}">${escape(group.bot)}</span>` +
+    (working
+      ? `<span class="state working" title="отвечает сейчас" role="img" aria-label="отвечает сейчас"></span>`
+      : '') +
+    (unread
+      ? unreadBadge(`Не прочитано чатов: ${unread}. Раскройте бота, чтобы увидеть какие`)
+      : '') +
+    // Пометка на карточке бота: прочитать все его непрочитанные чаты или пометить самый свежий.
+    markHtml(unread > 0, `data-mark-bot="${escape(group.bot)}"`) +
+    `<span class="timer ${line.heat}">${escape(line.timer)}</span>` +
+    `</span>` +
+    `<span class="meta"><span class="counts">${escape(line.counts)}</span></span>` +
+    `<span class="bar ${line.heat}" style="width:${(line.fraction * 100).toFixed(1)}%"></span>` +
+    `</button>` +
+    (open
+      ? `<div class="list chats">${group.rows
+          .map((row) => sessionHtml(row, now, { inGroup: true, hint: hints[row.id], here: here.get(row.id) }))
+          .join('')}</div>`
+      : '') +
+    `</div>`
   )
 }
 
@@ -64,6 +280,35 @@ export type PanelState = {
   failure: string | null
   /** Раскрыт ли блок «Без ответа больше суток». */
   oldOpen: boolean
+  /** Показывать только тёплые и отвечающие сейчас сессии. */
+  warmOnly?: boolean
+  /** Показывать только сессии этой нейросети; null — все. */
+  brand?: Brand | null
+  /** Показывать только непрочитанные. */
+  unreadOnly?: boolean
+  /** Боты, чьи чаты раскрыты под карточкой. */
+  openBots?: string[]
+  /** Подсказки на карточках по id сессии: «открываю…» или почему не открылась. */
+  hints?: Record<string, Hint>
+  /** Чат, открытый сейчас в Orca. */
+  current?: CurrentChat | null
+}
+
+/** Что оставляет фильтр «тёплые»: кэш жив (и дисковый у DeepSeek) или агент отвечает прямо сейчас. */
+export const isHot = (row: SessionRow, now: number): boolean =>
+  row.state === 'working' || cacheLine(row, now).heat !== 'cold'
+
+/** Строки на экране после фильтров, разложенные на свежие и старые. */
+export function visible(state: PanelState, now: number): { fresh: SessionRow[]; old: SessionRow[] } {
+  const rows = (state.snapshot?.rows ?? []).filter(
+    (row) =>
+      (!state.warmOnly || isHot(row, now)) &&
+      (!state.brand || brand(row) === state.brand) &&
+      (!state.unreadOnly || Boolean(row.unread))
+  )
+  const { fresh, old } = split(rows, now)
+  // Сутки без ответа — кэш не жив, даже «дисковый» у DeepSeek: под фильтром «тёплые» блок не нужен.
+  return { fresh, old: state.warmOnly ? [] : old }
 }
 
 const callout = (cls: string, text: string): string =>
@@ -79,19 +324,162 @@ export function warmCount(rows: SessionRow[], now: number): { warm: number; time
   return { warm: timed.filter((row) => (remaining(row, now) ?? 0) > 0).length, timed: timed.length }
 }
 
+export type BrandChip = {
+  brand: Brand
+  /** Отвечают прямо сейчас (статус working). */
+  working: number
+  /** Кэш жив: таймер не истёк, у DeepSeek — дисковый кэш. */
+  warm: number
+  /** Сессий этой нейросети в списке (без молчащих больше суток). */
+  total: number
+  /** Среднее число одновременно отвечающих за час; null — замеров ещё нет. */
+  avg: number | null
+}
+
+/** Нагрузку меньше минуты наблюдения не показываем: это шум одного замера. */
+const MIN_OBSERVED = 60_000
+
+/** Чипы нейросетей: по одному на каждую, что есть в свежих сессиях или работала за час. */
+export function brandChips(snapshot: SessionsSnapshot, now: number, keep: Brand | null = null): BrandChip[] {
+  const { fresh } = split(snapshot.rows, now)
+  const load = snapshot.load && snapshot.load.observedMs >= MIN_OBSERVED ? snapshot.load : null
+  const chips = new Map<Brand, BrandChip>()
+  const chip = (kind: Brand): BrandChip => {
+    let found = chips.get(kind)
+    if (!found) {
+      found = { brand: kind, working: 0, warm: 0, total: 0, avg: load ? (load.avg[kind] ?? 0) : null }
+      chips.set(kind, found)
+    }
+    return found
+  }
+  for (const row of fresh) {
+    const item = chip(brand(row))
+    item.total++
+    if (row.state === 'working') item.working++
+    if (cacheLine(row, now).heat !== 'cold') item.warm++
+  }
+  for (const [kind, avg] of Object.entries(load?.avg ?? {}) as [Brand, number][]) {
+    if (avg > 0) chip(kind)
+  }
+  // Выбранная в фильтре нейросеть не пропадает, даже если её сессий не осталось: иначе фильтр не снять.
+  if (keep) chip(keep)
+  return [...chips.values()].sort(
+    (a, b) =>
+      b.working - a.working ||
+      (b.avg ?? 0) - (a.avg ?? 0) ||
+      BRANDS.indexOf(a.brand) - BRANDS.indexOf(b.brand)
+  )
+}
+
+const decimal = (value: number): string => value.toFixed(1).replace('.', ',')
+const minutes = (ms: number): string => `${Math.round(ms / 60_000)} мин`
+
+function chipTitle(item: BrandChip, load: SessionsSnapshot['load']): string {
+  const name = BRAND_NAMES[item.brand]
+  const lines = [
+    `${name}`,
+    `● отвечают сейчас: ${item.working}`,
+    `○ кэш жив: ${item.warm} из ${item.total}`
+  ]
+  if (item.avg === null || !load) {
+    lines.push('⌀ средняя нагрузка: замеров меньше минуты, считаю')
+  } else {
+    const partial = load.observedMs < load.windowMs - MIN_OBSERVED
+    lines.push(
+      `⌀ средняя нагрузка: ${decimal(item.avg)} — столько сессий ${name} в среднем отвечали ` +
+        `одновременно за последние ${minutes(load.windowMs)}` +
+        (partial ? ` (видно ${minutes(load.observedMs)}: панель была закрыта или Orca перезапускалась)` : '') +
+        `. Считается по статусам агентов из Orca при каждом чтении логов, примерно раз в 12 с`
+    )
+  }
+  return lines.join('\n')
+}
+
+export function chipHtml(item: BrandChip, load: SessionsSnapshot['load'], picked = false): string {
+  const hint = picked ? 'Нажмите, чтобы показать все нейросети' : `Нажмите, чтобы оставить только ${BRAND_NAMES[item.brand]}`
+  // Нейросеть без дела (0 / 0 / ⌀0,0) — только значок: цифры в ней ничего не говорят, а место в узкой панели съедают.
+  const idle = item.working === 0 && item.warm === 0 && item.avg !== null && decimal(item.avg) === '0,0'
+  const numbers = idle
+    ? ''
+    : `<span class="n run">${item.working > 0 ? '<span class="state working"></span>' : '<span class="dot"></span>'}${item.working}</span>` +
+      `<span class="n warm"><span class="ring"></span>${item.warm}</span>` +
+      // Пока замеров меньше минуты — тире, а не «…»: многоточие читается как обрезанная цифра.
+      `<span class="n avg">⌀${item.avg === null ? '–' : decimal(item.avg)}</span>`
+  return (
+    `<button class="chip${item.working > 0 ? ' on' : ''}${picked ? ' picked' : ''}${idle ? ' idle' : ''}" data-brand="${item.brand}"` +
+    ` aria-pressed="${picked}" title="${escape(`${chipTitle(item, load)}\n\n${hint}`)}">` +
+    LOGOS[item.brand] +
+    numbers +
+    `</button>`
+  )
+}
+
+export function brandsHtml(snapshot: SessionsSnapshot, now: number, picked: Brand | null = null): string {
+  return brandChips(snapshot, now, picked)
+    .map((item) => chipHtml(item, snapshot.load, item.brand === picked))
+    .join('')
+}
+
+/** Счётчик тёплых в шапке — он же переключатель фильтра «только тёплые». */
+export function pillHtml(warm: number, timed: number, on: boolean): string {
+  const title = on
+    ? 'Показаны только тёплые и отвечающие сейчас сессии. Нажмите, чтобы показать все'
+    : 'Нажмите, чтобы оставить только тёплые (кэш жив) и отвечающие сейчас сессии'
+  return (
+    `<button class="pill${warm > 0 ? ' warm' : ''}${on ? ' on' : ''}" id="warm" aria-pressed="${on}" title="${title}">` +
+    `${on ? '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12l-4.5 5.5V13l-3 1.5V8.5z"/></svg>' : ''}` +
+    `тёплых ${warm} из ${timed}</button>`
+  )
+}
+
+/** Сколько непрочитанных — сессий, а не карточек: чаты бота считаются по одному. */
+export const unreadCount = (rows: SessionRow[]): number => rows.filter((row) => row.unread).length
+
+/** Счётчик непрочитанных в шапке — он же переключатель фильтра «только непрочитанные». */
+export function unreadPillHtml(count: number, on: boolean): string {
+  const title = on
+    ? 'Показаны только непрочитанные чаты. Нажмите, чтобы показать все'
+    : 'Нажмите, чтобы оставить только непрочитанные: чаты, которые закончили работу, пока вы не смотрели, и помеченные вручную'
+  return (
+    `<button class="pill${count > 0 ? ' has-unread' : ''}${on ? ' on unread-on' : ''}" id="unread" aria-pressed="${on}" title="${title}">` +
+    `${on ? '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12l-4.5 5.5V13l-3 1.5V8.5z"/></svg>' : ''}` +
+    `непрочитанных ${count}</button>`
+  )
+}
+
+/** Текст пустого списка под фильтрами. */
+function emptyFiltered(state: PanelState): { title: string; how: string } {
+  if (state.unreadOnly) return { title: 'Непрочитанных нет', how: 'нажмите «непрочитанных» в шапке' }
+  if (state.warmOnly) return { title: 'Тёплых сессий нет', how: 'нажмите «тёплых» в шапке' }
+  return { title: 'Сессий этой нейросети нет', how: 'нажмите выбранный чип' }
+}
+
 export function panelHtml(state: PanelState, now: number): string {
   const { snapshot, failure } = state
   const rows = snapshot?.rows ?? []
-  const { fresh, old } = split(rows, now)
+  const { fresh, old } = visible(state, now)
   const { warm, timed } = warmCount(rows, now)
+  const filtered = Boolean(state.warmOnly || state.brand || state.unreadOnly)
   const parts: string[] = []
   parts.push(
     `<header><h1>Кэш сессий</h1>` +
-      (snapshot ? `<span class="pill${warm > 0 ? ' warm' : ''}" id="warm">тёплых ${warm} из ${timed}</span>` : '') +
+      (snapshot ? pillHtml(warm, timed, state.warmOnly ?? false) : '') +
+      (snapshot ? unreadPillHtml(unreadCount(rows), state.unreadOnly ?? false) : '') +
       `<button id="refresh" title="Перечитать логи (не чаще раза в 10 секунд)" aria-label="Обновить">` +
       `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8m0-4v4h4M4 13a8 8 0 0 0 14.3 4.9L20 16m0 4v-4h-4"/></svg>` +
       `</button></header>`
   )
+  if (snapshot && rows.length > 0) {
+    parts.push(`<div class="brands" id="brands">${brandsHtml(snapshot, now, state.brand ?? null)}</div>`)
+  }
+  if (rows.length > 0) {
+    parts.push(
+      `<p class="legend"><span class="state working"></span>отвечает сейчас` +
+        `<span class="state waiting"></span>ждёт вас<span class="unread">новое</span>не прочитано` +
+        `<span class="here-item" title="${escape(HERE_TITLES.exact)}. Пунктир — открыто пространство чата, а вкладка неизвестна"><span class="here-key"></span>открыт сейчас</span>` +
+        `<span class="sep">·</span>таймер — остаток кэша</p>`
+    )
+  }
   if (failure) parts.push(callout('danger', failure))
   for (const warning of snapshot?.warnings ?? []) parts.push(callout('warning', warning))
   if (!snapshot && !failure) parts.push(`<p class="hint">Читаю логи сессий…</p>`)
@@ -101,30 +489,85 @@ export function panelHtml(state: PanelState, now: number): string {
         `<span>Откройте чат с агентом в Orca — он появится здесь.</span></div>`
     )
   }
+  if (snapshot && rows.length > 0 && filtered && fresh.length === 0 && old.length === 0) {
+    const empty = emptyFiltered(state)
+    parts.push(
+      `<div class="empty"><strong>${empty.title}</strong>` + `<span>Снимите фильтр: ${empty.how}.</span></div>`
+    )
+  }
+  const hints = state.hints ?? {}
+  const here = hereMap(rows, state.current)
+  const card = (row: SessionRow): string => sessionHtml(row, now, { hint: hints[row.id], here: here.get(row.id) })
   if (fresh.length > 0) {
-    parts.push(`<div class="list">${fresh.map((row) => sessionHtml(row, now)).join('')}</div>`)
+    const openBots = new Set(state.openBots ?? [])
+    const items = groupBots(fresh).map((item) =>
+      'bot' in item ? botHtml(item, now, openBots.has(item.bot), hints, here) : card(item.row)
+    )
+    parts.push(`<div class="list">${items.join('')}</div>`)
+  }
+  if (here.size > 0) {
+    // Панель сама к открытому чату не прокручивает: показывает кнопку, когда он вне видимой области.
+    parts.push(`<button id="jump" hidden title="Прокрутить к чату, открытому сейчас">к текущему</button>`)
   }
   if (old.length > 0) {
     parts.push(
       `<details id="old"${state.oldOpen ? ' open' : ''}>` +
-        `<summary>Без ответа больше суток · ${old.length}</summary>` +
-        `<div class="list">${old.map((row) => sessionHtml(row, now)).join('')}</div></details>`
+        `<summary${state.oldOpen ? '' : hereClass(strongest(old, here))}>Без ответа больше суток · ${old.length}</summary>` +
+        `<div class="list">${old.map(card).join('')}</div></details>`
     )
   }
   return parts.join('')
 }
 
 export const STYLE = `
-:root { --ok: #1a7f37; --warn: #9a6700; --run: #2f6feb; --danger: #cf222e; }
-html.dark { --ok: #3fb950; --warn: #d29922; --run: #58a6ff; --danger: #f85149; }
+:root { --ok: #1a7f37; --warn: #9a6700; --run: #2f6feb; --danger: #cf222e; --unread: #8250df; }
+html.dark { --ok: #3fb950; --warn: #d29922; --run: #58a6ff; --danger: #f85149; --unread: #a371f7; }
 * { box-sizing: border-box; }
 body { margin: 0; padding: 10px; font: 13px/1.35 var(--orca-font-sans, system-ui, sans-serif);
   color: var(--orca-foreground); background: var(--orca-background); }
-header { display: flex; align-items: center; gap: 8px; margin: 2px 2px 10px; }
-h1 { flex: 1; margin: 0; font-size: 14px; font-weight: 600; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 2px 2px 10px; }
+h1 { flex: 1; margin: 0; font-size: 14px; font-weight: 600; white-space: nowrap; }
 .pill { font-size: 11px; padding: 2px 8px; border: 1px solid var(--orca-border); border-radius: 999px;
   color: var(--orca-muted-foreground); white-space: nowrap; }
 .pill.warm { color: var(--ok); }
+button.pill { display: inline-flex; align-items: center; gap: 4px; font-family: inherit; line-height: inherit;
+  background: none; cursor: pointer; }
+button.pill:hover { background: var(--orca-accent); }
+.pill.on { color: var(--orca-background); background: var(--ok); border-color: var(--ok); font-weight: 600; }
+.pill.on:hover { background: color-mix(in srgb, var(--ok) 85%, var(--orca-foreground)); }
+.pill svg { width: 10px; height: 10px; fill: currentColor; }
+.pill.has-unread { color: var(--unread); border-color: color-mix(in srgb, var(--unread) 50%, var(--orca-border)); }
+.pill.unread-on { color: #fff; background: var(--unread); border-color: var(--unread); }
+.pill.unread-on:hover { background: color-mix(in srgb, var(--unread) 85%, var(--orca-foreground)); }
+.unread { flex: none; padding: 0 5px; font-size: 10px; font-weight: 700; line-height: 15px; letter-spacing: .02em;
+  color: #fff; background: var(--unread); border-radius: 999px; }
+/* Открыт сейчас: рамка цвета текста — не синяя («отвечает»), не жёлтая («ждёт»), не фиолетовая («новое»). */
+.session.here-exact { border-color: var(--orca-foreground); box-shadow: inset 0 0 0 1px var(--orca-foreground);
+  background: color-mix(in srgb, var(--orca-foreground) 7%, var(--orca-card)); }
+.session.here-top { border-color: var(--orca-foreground); border-style: dashed;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--orca-foreground) 35%, transparent); }
+.session.here-space { border-color: color-mix(in srgb, var(--orca-foreground) 55%, transparent); border-style: dashed; }
+summary.here-exact, summary.here-top, summary.here-space { color: var(--orca-foreground);
+  box-shadow: inset 0 0 0 1px var(--orca-foreground); }
+.here-item { display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; white-space: nowrap; }
+.here-key { flex: none; width: 12px; height: 9px; border-radius: 2px;
+  box-shadow: inset 0 0 0 2px var(--orca-foreground); }
+#jump { position: fixed; right: 12px; bottom: 12px; padding: 3px 10px; font: inherit; font-size: 11px;
+  color: var(--orca-background); background: var(--orca-foreground); border: 0; border-radius: 999px;
+  cursor: pointer; box-shadow: 0 2px 6px rgb(0 0 0 / .25); }
+#jump[hidden] { display: none; }
+#jump:focus-visible { outline: 2px solid var(--orca-ring); outline-offset: 1px; }
+.session.is-unread { border-left: 3px solid var(--unread); padding-left: 8px; }
+.session.is-unread .title { font-weight: 750; }
+.session.sub.is-unread { padding-left: 7px; }
+.mark { flex: none; display: grid; place-items: center; width: 18px; height: 18px; margin-left: auto;
+  border-radius: 4px; color: var(--orca-muted-foreground); opacity: .35; }
+.mark + .timer { margin-left: 0; }
+.mark.on { opacity: 1; color: var(--unread); }
+.mark svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linejoin: round; }
+.mark.on svg { fill: color-mix(in srgb, var(--unread) 25%, transparent); }
+.session:hover .mark, .session:focus-visible .mark { opacity: 1; }
+.mark:hover { color: var(--orca-foreground); background: color-mix(in srgb, var(--orca-foreground) 10%, transparent); }
 #refresh { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0;
   border-radius: 6px; background: none; color: var(--orca-muted-foreground); cursor: pointer; }
 #refresh:hover { background: var(--orca-accent); color: var(--orca-foreground); }
@@ -135,8 +578,9 @@ h1 { flex: 1; margin: 0; font-size: 14px; font-weight: 600; }
   text-align: left; font: inherit; color: inherit; cursor: pointer;
   background: var(--orca-card); border: 1px solid var(--orca-border);
   border-radius: calc(var(--orca-radius, 8px) - 2px); }
-.session:hover:not(:disabled) { background: var(--orca-accent); }
-.session:focus-visible, #refresh:focus-visible, summary:focus-visible {
+/* Наведение — только рамкой: заливка есть лишь у открытого сейчас чата, иначе их не различить. */
+.session:where(:hover:not(:disabled)) { border-color: color-mix(in srgb, var(--orca-foreground) 30%, var(--orca-border)); }
+.session:focus-visible, #refresh:focus-visible, summary:focus-visible, .pill:focus-visible, .chip:focus-visible {
   outline: 2px solid var(--orca-ring); outline-offset: 1px; }
 .session:disabled { cursor: default; }
 .top { display: flex; align-items: center; gap: 6px; }
@@ -155,7 +599,43 @@ h1 { flex: 1; margin: 0; font-size: 14px; font-weight: 600; }
 .timer.cold { color: var(--orca-muted-foreground); font-weight: 400; }
 .meta { display: flex; margin-top: 1px; font-size: 11px; color: var(--orca-muted-foreground); white-space: pre; }
 .place { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.facts { flex: none; }
+.server, .facts, .where { flex: none; }
+.brands { display: flex; flex-wrap: wrap; gap: 3px; margin: -4px 2px 8px; }
+.chip { flex: none; display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px 1px 4px;
+  font-size: 11px; white-space: nowrap; min-width: max-content;
+  font-family: inherit; line-height: inherit; background: none;
+  font-variant-numeric: tabular-nums; color: var(--orca-muted-foreground); cursor: pointer;
+  border: 1px solid var(--orca-border); border-radius: 999px; }
+.chip:hover { background: var(--orca-accent); }
+.chip.picked { border-color: var(--orca-foreground); color: var(--orca-foreground);
+  box-shadow: inset 0 0 0 1px var(--orca-foreground); }
+.chip .logo { width: 12px; height: 12px; }
+.chip.idle { padding: 1px 4px; opacity: .7; }
+.chip.idle.picked { opacity: 1; }
+.chip.on { border-color: var(--run); color: var(--orca-foreground);
+  background: color-mix(in srgb, var(--run) 10%, transparent); }
+.chip .n { flex: none; display: inline-flex; align-items: center; gap: 2px; }
+.chip .state, .chip .dot, .chip .ring { flex: none; width: 6px; height: 6px; border-radius: 50%; }
+.chip .dot { background: var(--orca-border); }
+.chip .ring { border: 1.5px solid var(--ok); }
+.chip .n.run { font-weight: 600; }
+.chip.on .n.run { color: var(--run); }
+.legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: -4px 2px 8px;
+  font-size: 11px; color: var(--orca-muted-foreground); }
+.legend .state { margin-left: 6px; }
+.legend .state:first-child { margin-left: 0; }
+.legend .sep { margin: 0 2px; }
+.legend .unread { margin-left: 6px; }
+.group { display: flex; flex-direction: column; gap: 4px; }
+.chev { flex: none; width: 0; height: 0; border-left: 4px solid currentColor; border-top: 3.5px solid transparent;
+  border-bottom: 3.5px solid transparent; color: var(--orca-muted-foreground); transition: transform .12s; }
+.group.open .chev { transform: rotate(90deg); }
+.botcard .brand { color: var(--orca-muted-foreground); }
+.botcard .counts { overflow: hidden; text-overflow: ellipsis; }
+.list.chats { gap: 4px; margin-left: 10px; padding-left: 8px; border-left: 2px solid var(--orca-border); }
+.session.sub { padding: 5px 9px 6px; }
+.note { display: block; margin-top: 2px; font-size: 11px; color: var(--danger); white-space: normal; }
+.note.busy { color: var(--orca-muted-foreground); }
 .bar { position: absolute; left: 0; bottom: 0; height: 2px; }
 .bar.warm { background: var(--ok); }
 .bar.low { background: var(--warn); }
