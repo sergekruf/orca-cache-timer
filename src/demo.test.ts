@@ -3,6 +3,8 @@
 import { writeFileSync } from 'node:fs'
 import { assert, test } from 'orca/testing'
 import { mixed } from './fixtures'
+import type { SearchHit } from './protocol'
+import { resultsHtml, SEARCH_BAR, SEARCH_STYLE } from './searchview'
 import { panelHtml, STYLE, type PanelState } from './view'
 
 const THEME =
@@ -32,8 +34,8 @@ const demo: PanelState = {
 }
 
 export const demoPage = (now: number): string =>
-  `<!doctype html><html lang="ru"><meta charset="utf-8"><style>${THEME}${STYLE}</style>` +
-  `<body><main>${panelHtml(demo, now)}</main></body></html>`
+  `<!doctype html><html lang="ru"><meta charset="utf-8"><style>${THEME}${STYLE}${SEARCH_STYLE}</style>` +
+  `<body>${SEARCH_BAR}<main>${panelHtml(demo, now)}</main></body></html>`
 
 test('демо-страница собирается из примера и не требует Orca', () => {
   const page = demoPage(Date.now())
@@ -42,4 +44,36 @@ test('демо-страница собирается из примера и не
   assert.match(page, /непрочитанных 2/)
   assert.match(page, /here-exact/)
   if (process.env.DEMO_HTML) writeFileSync(process.env.DEMO_HTML, page)
+})
+
+/** Выдуманные результаты поиска для docs/search.png. */
+const found = (patch: Partial<SearchHit>): SearchHit => ({
+  id: String(patch.title), title: '', agent: 'claude', project: null, bot: null, at: null, snippets: [], copies: 0, open: 'row',
+  resume: null, ...patch
+})
+export const demoSearch = (now: number): string => {
+  const day = 86_400_000
+  const hits = [
+    found({ title: 'Салфетки для праздника', project: 'Интернет-магазин', at: now - 40 * 60_000,
+      snippets: ['Готово: [[салфетка]] 33×33 см, по краю узор из листьев.'] }),
+    found({ title: 'Вопросы покупателей', bot: BOT, at: now - 2 * day, open: 'bot',
+      snippets: ['Покупатель спрашивает, можно ли заменить [[салфетку]] на синюю.'] }),
+    found({ title: 'Печать на складе', project: 'Склад', agent: 'codex', at: now - 35 * day, open: 'closed', copies: 2,
+      resume: "cd '/Users/me/sklad' && codex resume 'demo'", snippets: ['…принтер мнёт край [[салфеток]], проверь подачу…'] })
+  ]
+  const answer = { state: 'ok' as const, hits, total: 3, partial: false, broken: false, repaired: [], forms: ['салфетка', 'салфетки'], building: null, reason: null }
+  return (
+    `<!doctype html><html lang="ru"><meta charset="utf-8"><style>${THEME}${STYLE}${SEARCH_STYLE}</style><body>` +
+    SEARCH_BAR.replace('placeholder=', 'value="салфетка" placeholder=').replace(' hidden>', '>') +
+    resultsHtml({ query: 'салфетка', busy: false, answer, answered: 'салфетка', hints: {} }, now, null, hits[0].id) +
+    `</body></html>`
+  )
+}
+
+test('демо-страница поиска собирается на выдуманных чатах', () => {
+  const page = demoSearch(Date.now())
+  assert.match(page, /<mark>Салфетки<\/mark> для праздника/)
+  assert.match(page, />закрыт</)
+  assert.match(page, />открыт сейчас</)
+  if (process.env.DEMO_SEARCH_HTML) writeFileSync(process.env.DEMO_SEARCH_HTML, page)
 })

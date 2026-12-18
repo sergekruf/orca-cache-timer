@@ -2,7 +2,7 @@ import { assert, test } from 'orca/testing'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { activeTabOf, parseTabs, readActiveView, sessionOfTab, TabsReader } from './active'
+import { activeTabOf, parseTabs, readActiveView, sessionOfTab, tabIsGone, TabsReader } from './active'
 
 const CHAT = 'structured-agent-session-aaaaaaaa-0000-0000-0000-000000000001'
 const BOT_CHAT = 'structured-agent-session-bbbbbbbb-0000-0000-0000-000000000002'
@@ -68,4 +68,14 @@ test('профиль перечитывается только когда баз
   fs.writeFileSync(path.join(dir, 'active-view.json'), JSON.stringify({ activeView: 'settings' }))
   assert.equal(readActiveView(dir), 'settings')
   fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('вкладки нет точно, только когда список вкладок пространства прочитан', () => {
+  const state = parseTabs(parts)
+  assert.deepEqual(state.listed, ['folder:bot'])
+  assert.equal(tabIsGone(state, 'cccccccc-0000-0000-0000-000000000003', 'folder:bot'), false)
+  assert.equal(tabIsGone(state, 'dddddddd-0000-0000-0000-000000000004', 'folder:bot'), true)
+  assert.equal(tabIsGone(state, 'dddddddd-0000-0000-0000-000000000004', 'repo1::/Users/me/site'), false)
+  assert.equal(tabIsGone(state, 'dddddddd-0000-0000-0000-000000000004', null), false)
+  assert.equal(tabIsGone({ ...state, chats: {} }, 'dddddddd-0000-0000-0000-000000000004', 'folder:bot'), false)
 })

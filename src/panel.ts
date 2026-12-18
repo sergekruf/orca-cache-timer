@@ -4,9 +4,12 @@
 import './protocol'
 import type { CurrentChat, SessionRow, SessionsSnapshot, SshChange } from './protocol'
 import { BRANDS, type Brand } from './format'
+import { SearchBox } from './searchbox'
+import { resultsHtml, SEARCH_BAR, SEARCH_STYLE } from './searchview'
 import {
   botTick,
   brandsHtml,
+  filterLabel,
   groupBots,
   hereMap,
   panelHtml,
@@ -51,10 +54,62 @@ let drawnPill = ''
 const text = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 
 const style = document.createElement('style')
-style.textContent = STYLE
+style.textContent = STYLE + SEARCH_STYLE
 document.head.append(style)
+// Строка поиска живёт вне списка: его перерисовка не сбивает набор и курсор.
+const bar = document.createElement('div')
+bar.innerHTML = SEARCH_BAR
 const root = document.createElement('main')
-document.body.append(root)
+const results = document.createElement('section')
+results.hidden = true
+document.body.append(...Array.from(bar.childNodes), results, root)
+const field = document.querySelector<HTMLInputElement>('#search')!
+const clear = document.querySelector<HTMLButtonElement>('#search-clear')!
+/** Id этой панели: её новый поиск обрывает прежний, а поиск в другом окне — нет. */
+const client = Math.random().toString(36).slice(2)
+const search = new SearchBox({
+  run: (query, limit) => orca.plugin.request('search.run', { query, client, limit }),
+  open: ({ id, bot }) => orca.plugin.request('search.open', { id, bot }),
+  isCurrent: (id) => state.current?.sessionId === id,
+  findKey: /Mac/.test(navigator.platform) ? 'Cmd+F' : 'Ctrl+F',
+  draw: drawSearch
+})
+
+function drawSearch(): void {
+  const { active } = search
+  clear.hidden = field.value === ''
+  if (results.hidden === active) {
+    results.hidden = !active
+    root.hidden = active
+    window.scrollTo(0, 0)
+  }
+  // Перерисовка не должна уводить клавиатурный фокус со строки результата.
+  const focused = document.activeElement instanceof HTMLElement ? document.activeElement.dataset.hit : undefined
+  results.innerHTML = active ? resultsHtml(search.state, Date.now(), filterLabel(state), state.current?.sessionId ?? null) : ''
+  if (focused) results.querySelector<HTMLElement>(`[data-hit="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true })
+}
+
+function clearSearch(): void {
+  field.value = ''
+  search.clear()
+  field.focus()
+}
+
+field.addEventListener('input', () => search.type(field.value))
+field.addEventListener('keydown', (event) => {
+  // Enter, который завершает ввод через IME, поиск не запускает.
+  if (event.key === 'Enter' && !event.isComposing) search.submit()
+})
+clear.addEventListener('click', clearSearch)
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && field.value !== '') clearSearch()
+})
+results.addEventListener('click', (event) => {
+  const target = event.target as Element
+  if (target.closest('#more')) return search.more()
+  const id = target.closest<HTMLElement>('[data-hit]')?.dataset.hit
+  if (id) void search.open(id)
+})
 
 function layoutKey(now: number): string {
   // Под фильтром «тёплые» остывшая сессия должна пропасть: состав строк считаем уже после фильтров.
@@ -71,15 +126,26 @@ function layoutKey(now: number): string {
   )
 }
 
+/** Селектор фильтра в фокусе: перерисовка не должна ронять клавиатурный фокус. */
+function focusedFilter(): string | null {
+  const item = document.activeElement
+  if (!(item instanceof HTMLElement)) return null
+  if (item.dataset.brand) return `.chip[data-brand="${item.dataset.brand}"]`
+  return item.id === 'warm' || item.id === 'unread' ? `#${item.id}` : null
+}
+
 function draw(): void {
   const now = Date.now()
   drawn = layoutKey(now)
   drawnBrands = state.snapshot ? brandsHtml(state.snapshot, now, state.brand ?? null) : ''
   drawnPill = ''
   // Пока пользователь набирает адрес сервера, перерисовка не должна сбивать поле.
-  const typing = document.activeElement instanceof HTMLInputElement ? document.activeElement : null
+  const active = document.activeElement
+  const typing = active instanceof HTMLInputElement && active.id === 'ssh-host' ? active : null
   const caret = typing && ([typing.selectionStart, typing.selectionEnd] as const)
+  const filter = focusedFilter()
   root.innerHTML = panelHtml(state, now)
+  if (filter) root.querySelector<HTMLElement>(filter)?.focus({ preventScroll: true })
   if (caret) {
     const field = root.querySelector<HTMLInputElement>('#ssh-host')
     field?.focus({ preventScroll: true })
@@ -114,7 +180,10 @@ async function loadCurrent(): Promise<void> {
   try {
     const current: CurrentChat | null = await orca.plugin.request('sessions.current')
     const before = JSON.stringify(state.current ?? null)
+    const chat = state.current?.sessionId ?? null
     state.current = current
+    // В результатах поиска помечен чат на экране: он сменился — отметка переходит.
+    if (search.active && (current?.sessionId ?? null) !== chat) drawSearch()
     if (JSON.stringify(current ?? null) !== before && layoutKey(Date.now()) !== drawn) draw()
   } catch {
     // Воркер не ответил: оставляем прежнюю подсветку до следующего опроса.
@@ -171,7 +240,11 @@ function refreshTimers(): void {
   if (pill) {
     const { warm, timed } = warmCount(snapshot.rows, now)
     const html = pillHtml(warm, timed, state.warmOnly ?? false)
-    if (html !== drawnPill && html !== pill.outerHTML) pill.outerHTML = html
+    if (html !== drawnPill && html !== pill.outerHTML) {
+      const focused = document.activeElement === pill
+      pill.outerHTML = html
+      if (focused) root.querySelector<HTMLElement>('#warm')?.focus({ preventScroll: true })
+    }
     drawnPill = html
   }
   // Чипы меняются редко (остыл кэш): пересобираем, только если текст другой, чтобы не сбить подсказку.
@@ -180,7 +253,9 @@ function refreshTimers(): void {
     const html = brandsHtml(snapshot, now, state.brand ?? null)
     if (html !== drawnBrands) {
       drawnBrands = html
+      const filter = focusedFilter()
       brands.innerHTML = html
+      if (filter?.startsWith('.chip')) root.querySelector<HTMLElement>(filter)?.focus({ preventScroll: true })
     }
   }
 }
@@ -222,7 +297,9 @@ async function open(id: string): Promise<void> {
   setHint(id, { text: 'Открываю…', busy: true })
   try {
     const answer = await orca.plugin.request('sessions.open', { id })
-    setHint(id, answer.opened ? null : { text: `Не открылся: ${answer.reason ?? 'причина неизвестна'}` })
+    if (answer.opened) setHint(id, null)
+    else if (answer.closed) setHint(id, { text: 'Чат закрыт' })
+    else setHint(id, { text: `Не открылся: ${answer.reason ?? 'причина неизвестна'}` })
     // Открытый чат прочитан: воркер снял отметку, свежий снимок — на следующем тике.
     if (answer.opened) nextPollAt = 0
   } catch (error) {
@@ -326,6 +403,13 @@ root.addEventListener('click', (event) => {
   }
   if (target.closest('#unread')) {
     state.unreadOnly = !state.unreadOnly
+    saveFilter()
+    return draw()
+  }
+  if (target.closest('#reset-filters')) {
+    state.warmOnly = false
+    state.unreadOnly = false
+    state.brand = null
     saveFilter()
     return draw()
   }

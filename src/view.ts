@@ -67,7 +67,7 @@ function closedReason(row: SessionRow): string | null {
  */
 export type Here = 'exact' | 'top' | 'space'
 
-const HERE_TITLES: Record<Here, string> = {
+export const HERE_TITLES: Record<Here, string> = {
   exact: 'Этот чат открыт в Orca сейчас',
   top: 'Открыто пространство этого чата; какая вкладка в нём — неизвестно, это самый свежий чат пространства',
   space: 'Открыто пространство этого чата; какая вкладка в нём — неизвестно'
@@ -425,6 +425,9 @@ function chipTitle(item: BrandChip, load: SessionsSnapshot['load']): string {
   return lines.join('\n')
 }
 
+/** Галочка выбранного фильтра: выбор виден не только цветом. Одна на все фильтры панели. */
+const CHECK = '<svg class="check" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 8.5 3.2 3.2L13 5"/></svg>'
+
 export function chipHtml(item: BrandChip, load: SessionsSnapshot['load'], picked = false): string {
   const hint = picked ? 'Нажмите, чтобы показать все нейросети' : `Нажмите, чтобы оставить только ${BRAND_NAMES[item.brand]}`
   // Нейросеть без дела (0 / 0 / ⌀0,0) — только значок: цифры в ней ничего не говорят, а место в узкой панели съедают.
@@ -436,8 +439,9 @@ export function chipHtml(item: BrandChip, load: SessionsSnapshot['load'], picked
       // Пока замеров меньше минуты — тире, а не «…»: многоточие читается как обрезанная цифра.
       `<span class="n avg">⌀${item.avg === null ? '–' : decimal(item.avg)}</span>`
   return (
-    `<button class="chip${item.working > 0 ? ' on' : ''}${picked ? ' picked' : ''}${idle ? ' idle' : ''}" data-brand="${item.brand}"` +
+    `<button class="chip${picked ? ' picked' : ''}${idle ? ' idle' : ''}" data-brand="${item.brand}"` +
     ` aria-pressed="${picked}" title="${escape(`${chipTitle(item, load)}\n\n${hint}`)}">` +
+    (picked ? CHECK : '') +
     LOGOS[item.brand] +
     numbers +
     `</button>`
@@ -457,7 +461,7 @@ export function pillHtml(warm: number, timed: number, on: boolean): string {
     : 'Нажмите, чтобы оставить только тёплые (кэш жив) и отвечающие сейчас сессии'
   return (
     `<button class="pill${warm > 0 ? ' warm' : ''}${on ? ' on' : ''}" id="warm" aria-pressed="${on}" title="${title}">` +
-    `${on ? '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12l-4.5 5.5V13l-3 1.5V8.5z"/></svg>' : ''}` +
+    `${on ? CHECK : ''}` +
     `тёплых ${warm} из ${timed}</button>`
   )
 }
@@ -471,17 +475,36 @@ export function unreadPillHtml(count: number, on: boolean): string {
     ? 'Показаны только непрочитанные чаты. Нажмите, чтобы показать все'
     : 'Нажмите, чтобы оставить только непрочитанные: чаты, которые закончили работу, пока вы не смотрели, и помеченные вручную'
   return (
-    `<button class="pill${count > 0 ? ' has-unread' : ''}${on ? ' on unread-on' : ''}" id="unread" aria-pressed="${on}" title="${title}">` +
-    `${on ? '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12l-4.5 5.5V13l-3 1.5V8.5z"/></svg>' : ''}` +
+    `<button class="pill${count > 0 ? ' has-unread' : ''}${on ? ' on' : ''}" id="unread" aria-pressed="${on}" title="${title}">` +
+    `${on ? CHECK : ''}` +
     `непрочитанных ${count}</button>`
   )
 }
 
-/** Текст пустого списка под фильтрами. */
-function emptyFiltered(state: PanelState): { title: string; how: string } {
-  if (state.unreadOnly) return { title: 'Непрочитанных нет', how: 'нажмите «непрочитанных» в шапке' }
-  if (state.warmOnly) return { title: 'Тёплых сессий нет', how: 'нажмите «тёплых» в шапке' }
-  return { title: 'Сессий этой нейросети нет', how: 'нажмите выбранный чип' }
+/** Какие фильтры включены, словами: «Claude + тёплые»; null — фильтров нет. */
+export function filterLabel(state: Pick<PanelState, 'brand' | 'warmOnly' | 'unreadOnly'>): string | null {
+  const parts = [
+    state.brand ? BRAND_NAMES[state.brand] : null,
+    state.warmOnly ? 'тёплые' : null,
+    state.unreadOnly ? 'непрочитанные' : null
+  ].filter(Boolean)
+  return parts.length > 0 ? parts.join(' + ') : null
+}
+
+/** Строка под фильтрами, пока показана часть списка: что выбрано, сколько видно и как снять. */
+function filterBar(state: PanelState, shown: number, total: number): string {
+  const label = filterLabel(state)
+  if (!label) return ''
+  return (
+    `<p class="filterbar"><span><strong>Только ${escape(label)}</strong> · ${shown} из ${total}</span>` +
+    `<button id="reset-filters" class="ssh-btn" title="Показать все сессии">Сбросить</button></p>`
+  )
+}
+
+/** Заголовок пустого списка под фильтрами. */
+function emptyFiltered(state: PanelState): string {
+  if (state.unreadOnly) return 'Непрочитанных нет'
+  return state.warmOnly ? 'Тёплых сессий нет' : 'Сессий этой нейросети нет'
 }
 
 export function panelHtml(state: PanelState, now: number): string {
@@ -502,6 +525,7 @@ export function panelHtml(state: PanelState, now: number): string {
   if (snapshot && rows.length > 0) {
     parts.push(`<div class="brands" id="brands">${brandsHtml(snapshot, now, state.brand ?? null)}</div>`)
   }
+  if (snapshot) parts.push(filterBar(state, fresh.length + old.length, rows.length))
   if (rows.length > 0) {
     parts.push(
       `<p class="legend"><span class="state working"></span>отвечает сейчас` +
@@ -521,9 +545,8 @@ export function panelHtml(state: PanelState, now: number): string {
     )
   }
   if (snapshot && rows.length > 0 && filtered && fresh.length === 0 && old.length === 0) {
-    const empty = emptyFiltered(state)
     parts.push(
-      `<div class="empty"><strong>${empty.title}</strong>` + `<span>Снимите фильтр: ${empty.how}.</span></div>`
+      `<div class="empty"><strong>${emptyFiltered(state)}</strong>` + `<span>Нажмите «Сбросить», чтобы увидеть все.</span></div>`
     )
   }
   const hints = state.hints ?? {}
@@ -551,8 +574,10 @@ export function panelHtml(state: PanelState, now: number): string {
 }
 
 export const STYLE = `
-:root { --ok: #1a7f37; --warn: #9a6700; --run: #2f6feb; --danger: #cf222e; --unread: #8250df; }
-html.dark { --ok: #3fb950; --warn: #d29922; --run: #58a6ff; --danger: #f85149; --unread: #a371f7; }
+:root { --ok: #1a7f37; --warn: #9a6700; --run: #2f6feb; --danger: #cf222e; --unread: #8250df;
+  --run-picked: #79b8ff; --ok-picked: #56d364; }
+html.dark { --ok: #3fb950; --warn: #d29922; --run: #58a6ff; --danger: #f85149; --unread: #a371f7;
+  --run-picked: #0757c2; --ok-picked: #116329; }
 * { box-sizing: border-box; }
 body { margin: 0; padding: 10px; font: 13px/1.35 var(--orca-font-sans, system-ui, sans-serif);
   color: var(--orca-foreground); background: var(--orca-background); }
@@ -564,12 +589,16 @@ h1 { flex: 1; margin: 0; font-size: 14px; font-weight: 600; white-space: nowrap;
 button.pill { display: inline-flex; align-items: center; gap: 4px; font-family: inherit; line-height: inherit;
   background: none; cursor: pointer; }
 button.pill:hover { background: var(--orca-accent); }
-.pill.on { color: var(--orca-background); background: var(--ok); border-color: var(--ok); font-weight: 600; }
-.pill.on:hover { background: color-mix(in srgb, var(--ok) 85%, var(--orca-foreground)); }
-.pill svg { width: 10px; height: 10px; fill: currentColor; }
 .pill.has-unread { color: var(--unread); border-color: color-mix(in srgb, var(--unread) 50%, var(--orca-border)); }
-.pill.unread-on { color: #fff; background: var(--unread); border-color: var(--unread); }
-.pill.unread-on:hover { background: color-mix(in srgb, var(--unread) 85%, var(--orca-foreground)); }
+/* Включённый фильтр — один вид на всю панель: заливка цветом текста и галочка. Остальные приглушены. */
+button.pill.on, button.chip.picked { color: var(--orca-background); background: var(--orca-foreground);
+  border-color: var(--orca-foreground); font-weight: 600; }
+button.pill.on:hover, button.chip.picked:hover { background: color-mix(in srgb, var(--orca-foreground) 85%, var(--orca-background)); }
+.check { flex: none; width: 10px; height: 10px; fill: none; stroke: currentColor; stroke-width: 2.4;
+  stroke-linecap: round; stroke-linejoin: round; }
+main:has([aria-pressed="true"]) :is(.pill, .chip)[aria-pressed="false"]:not(:hover, :focus-visible) { opacity: .6; }
+.filterbar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin: 0 2px 10px; font-size: 12px; }
+.filterbar .ssh-btn { padding: 1px 8px; font-size: 11px; }
 .unread { flex: none; padding: 0 5px; font-size: 10px; font-weight: 700; line-height: 15px; letter-spacing: .02em;
   color: #fff; background: var(--unread); border-radius: 999px; }
 /* Открыт сейчас: рамка цвета текста — не синяя («отвечает»), не жёлтая («ждёт»), не фиолетовая («новое»). */
@@ -611,8 +640,10 @@ summary.here-exact, summary.here-top, summary.here-space { color: var(--orca-for
   border-radius: calc(var(--orca-radius, 8px) - 2px); }
 /* Наведение — только рамкой: заливка есть лишь у открытого сейчас чата, иначе их не различить. */
 .session:where(:hover:not(:disabled)) { border-color: color-mix(in srgb, var(--orca-foreground) 30%, var(--orca-border)); }
-.session:focus-visible, #refresh:focus-visible, summary:focus-visible, .pill:focus-visible, .chip:focus-visible {
+.session:focus-visible, #refresh:focus-visible, summary:focus-visible {
   outline: 2px solid var(--orca-ring); outline-offset: 1px; }
+/* Фокус с клавиатуры — пунктир снаружи, чтобы не путался с выбором (заливкой). */
+.pill:focus-visible, .chip:focus-visible { outline: 2px dashed var(--orca-ring); outline-offset: 2px; }
 .session:disabled { cursor: default; }
 .top { display: flex; align-items: center; gap: 6px; }
 .brand { display: flex; flex: none; }
@@ -638,19 +669,20 @@ summary.here-exact, summary.here-top, summary.here-space { color: var(--orca-for
   font-variant-numeric: tabular-nums; color: var(--orca-muted-foreground); cursor: pointer;
   border: 1px solid var(--orca-border); border-radius: 999px; }
 .chip:hover { background: var(--orca-accent); }
-.chip.picked { border-color: var(--orca-foreground); color: var(--orca-foreground);
-  box-shadow: inset 0 0 0 1px var(--orca-foreground); }
 .chip .logo { width: 12px; height: 12px; }
-.chip.idle { padding: 1px 4px; opacity: .7; }
-.chip.idle.picked { opacity: 1; }
-.chip.on { border-color: var(--run); color: var(--orca-foreground);
-  background: color-mix(in srgb, var(--run) 10%, transparent); }
+.chip.idle { padding: 1px 4px; }
+.chip.idle.picked { padding-right: 6px; }
 .chip .n { flex: none; display: inline-flex; align-items: center; gap: 2px; }
 .chip .state, .chip .dot, .chip .ring { flex: none; width: 6px; height: 6px; border-radius: 50%; }
 .chip .dot { background: var(--orca-border); }
 .chip .ring { border: 1.5px solid var(--ok); }
 .chip .n.run { font-weight: 600; }
-.chip.on .n.run { color: var(--run); }
+/* «Отвечает» — только точка и её число. На залитом чипе фон обратный, поэтому и оттенки другие. */
+.chip .n.run:has(.working) { color: var(--run); }
+.chip.picked .n.run:has(.working) { color: var(--run-picked); }
+.chip.picked .state.working { background: var(--run-picked); }
+.chip.picked .ring { border-color: var(--ok-picked); }
+.chip.picked .dot { background: color-mix(in srgb, var(--orca-background) 50%, transparent); }
 .legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: -4px 2px 8px;
   font-size: 11px; color: var(--orca-muted-foreground); }
 .legend .state { margin-left: 6px; }

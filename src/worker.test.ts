@@ -33,7 +33,8 @@ const profile = (worktree: string, active: Record<string, string>) => ({
     groups: Object.fromEntries(
       Object.entries(active).map(([key, id]) => [key, [{ id: 'g', activeTabId: `structured-agent-session-${id}` as string | null }]])
     ),
-    chats: {}
+    chats: {} as Record<string, string>,
+    listed: [] as string[]
   },
   view: 'terminal' as string | null
 })
@@ -454,10 +455,10 @@ test('чат бота (папка ~/.orca/bots) открывается чере�
   assert.deepEqual(answer, { opened: true })
   assert.deepEqual(opened, [`Помощник:${botChat.sessionId}`])
   assert.equal(mock.callsOf('workspace.open').length, 0)
-  refuse = 'Помощник has no chat'
+  refuse = 'Orca не ответила за 20 секунд'
   assert.deepEqual(await worker.request('sessions.open', { id: botChat.sessionId }), {
     opened: false,
-    reason: 'Помощник has no chat'
+    reason: 'Orca не ответила за 20 секунд'
   })
   assert.deepEqual(await worker.request('sessions.open', { id: chat.sessionId }), { opened: true })
   await worker.deactivate()
@@ -598,7 +599,8 @@ test('открытый сейчас чат: вкладка из профиля O
       'repo1::/Users/me/site': [{ id: 'g1', activeTabId: `structured-agent-session-${chat.sessionId}` as string | null }],
       'repo2::/Users/me/shop': [{ id: 'g2', activeTabId: 'terminal-7' }]
     } as Record<string, { id: string; activeTabId: string | null }[]>,
-    chats: {} as Record<string, string>
+    chats: {} as Record<string, string>,
+    listed: [] as string[]
   }
   let view: string | null = 'terminal'
   main.setDeps({
@@ -713,5 +715,241 @@ test('клик по чату: открыт только тот, что на эк
   })
   assert.deepEqual(await unread(), ['Второй'])
   assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+const BOT = 'folder:bot-1'
+const botChat = (n: number, title: string, patch: Partial<typeof chat> = {}) => ({
+  ...chat,
+  sessionId: `cccccccc-0000-0000-0000-00000000000${n}`,
+  nativeId: `native-bot-${n}`,
+  title,
+  workspaceId: BOT,
+  ...patch
+})
+const botHost = (agents: unknown[] = []) =>
+  mockHost({
+    results: {
+      'workspace.list': {
+        workspaces: [
+          { id: BOT, kind: 'folder', name: 'Помощник', project: null, path: '/Users/me/.orca/bots/bot', branch: null, hostId: null }
+        ],
+        truncated: false
+      },
+      'workspace.open': { opened: true },
+      'agents.list': { agents } as never
+    }
+  })
+
+test('служебные чаты Orca скрыты и не возвращаются строкой агента; чат владельца с тем же названием остаётся', async () => {
+  const service = botChat(1, 'Tidy-up')
+  const own = botChat(2, 'Tidy-up')
+  const agent = { terminalId: null, title: 'Tidy-up', agent: 'claude', state: 'done', stateStartedAt: 1 }
+  let ids = new Set([service.sessionId, 'cccccccc-0000-0000-0000-000000000009'])
+  let clock = 100_000
+  main.setDeps({
+    now: () => clock,
+    readSessions: async () => [service, own],
+    readServiceChats: () => ids,
+    logs: { read: () => info() },
+    tabs: {
+      read: async () => {
+        throw new Error('профиль Orca не найден')
+      }
+    }
+  })
+  const mock = botHost([
+    { ...agent, sessionId: service.nativeId },
+    // Служебный чат, у которого вкладки нет вовсе.
+    { ...agent, sessionId: 'cccccccc-0000-0000-0000-000000000009' }
+  ])
+  const worker = await mountWorker(main, { host: mock })
+  const shown = async () => (await worker.request('sessions.list')).rows.map((row) => row.id)
+  assert.deepEqual(await shown(), [own.sessionId])
+  // Список служебных чатов не прочитан: показываем всё.
+  ids = new Set()
+  clock += 20_000
+  assert.ok((await shown()).includes(service.sessionId))
+  await worker.deactivate()
+})
+
+test('чат без вкладки скрыт, только если это точно: профиль прочитан, пространство в нём есть, чат не новый', async () => {
+  const open = botChat(1, 'Открытый')
+  const gone = botChat(2, 'Без вкладки')
+  const fresh = botChat(3, 'Новый', { updatedAt: 999_000 })
+  const elsewhere = botChat(4, 'Пространства нет в профиле', { workspaceId: 'folder:unknown' })
+  let clock = 1_000_000
+  let state = { ...profile(BOT, {}).state, chats: { 'agent-chat-tab-v1-1': open.sessionId } as Record<string, string>, listed: [BOT] }
+  let readable = true
+  main.setDeps({
+    now: () => clock,
+    readSessions: async () => [open, gone, fresh, elsewhere],
+    readServiceChats: () => new Set(),
+    logs: { read: () => info() },
+    tabs: {
+      read: async () => {
+        if (!readable) throw new Error('профиль Orca не найден')
+        return { state, view: 'terminal' }
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host: botHost() })
+  const shown = async () => {
+    clock += 11_000
+    return (await worker.request('sessions.list')).rows.map((row) => row.title)
+  }
+  assert.deepEqual(await shown(), ['Открытый', 'Новый', 'Пространства нет в профиле'])
+  // Профиль не прочитан или в нём не нашлось ни одного чата — не прячем ничего.
+  readable = false
+  assert.equal((await shown()).length, 4)
+  readable = true
+  state = { ...state, chats: {} }
+  assert.equal((await shown()).length, 4)
+  await worker.deactivate()
+})
+
+test('чат бота закрылся перед кликом: «Чат закрыт», карточка исчезает и возвращается, если чат снова ожил', async () => {
+  const closed = botChat(1, 'Закрытый')
+  const other = botChat(2, 'Другой')
+  let clock = 100_000
+  main.setDeps({
+    now: () => clock,
+    readSessions: async () => [closed, other],
+    readServiceChats: () => new Set(),
+    logs: { read: () => info() },
+    tabs: { read: async () => profile(BOT, {}) },
+    openBotChat: async (bot, id) => {
+      throw new Error(`${bot} has no chat ${id}. \`orca bot chats --bot "${bot}" --all\` lists them.`)
+    }
+  })
+  const worker = await mountWorker(main, { host: botHost() })
+  const shown = async () => (await worker.request('sessions.list')).rows.map((row) => row.title)
+  assert.deepEqual(await shown(), ['Закрытый', 'Другой'])
+  assert.deepEqual(await worker.request('sessions.open', { id: closed.sessionId }), {
+    opened: false,
+    closed: true,
+    reason: 'Чат закрыт'
+  })
+  // Снимок собирается заново, не дожидаясь 10 секунд.
+  assert.deepEqual(await shown(), ['Другой'])
+  closed.updatedAt = clock + 1
+  clock += 20_000
+  assert.deepEqual(await shown(), ['Закрытый', 'Другой'])
+  await worker.deactivate()
+})
+
+test('обычный чат закрылся перед кликом: «Чат закрыт», а не совет искать его вкладку', async () => {
+  const second = { ...chat, sessionId: 'aaaaaaaa-0000-0000-0000-00000000000b', nativeId: 'n-b', title: 'Второй' }
+  let chats = [chat, second]
+  main.setDeps({
+    now: () => 100_000,
+    readSessions: async () => chats,
+    readServiceChats: () => new Set(),
+    logs: { read: () => info() },
+    tabs: { read: async () => profile(SITE, { [SITE]: chat.sessionId }) },
+    sleep: async () => {}
+  })
+  const worker = await mountWorker(main, { host: host() })
+  await worker.request('sessions.list')
+  chats = [chat]
+  assert.equal((await worker.request('sessions.open', { id: second.sessionId })).closed, true)
+  assert.ok(!(await worker.request('sessions.list')).rows.some((row) => row.id === second.sessionId))
+  await worker.deactivate()
+})
+
+test('поиск: открытый чат, чат бота, закрытая сессия; новый запрос обрывает прежний; ничего не сохраняется', async () => {
+  const BOT_CHAT = 'cccccccc-0000-0000-0000-000000000001'
+  const opened: string[] = []
+  const found = (patch: object) => ({
+    agent: 'claude', sessionId: 'n', title: 'Без имени', cwd: null, updatedAt: 1, snippet: '[[семена]]', saidAt: null, chatId: null,
+    workspaceId: null, resume: null, ...patch
+  })
+  let hold: Promise<void> | null = null
+  main.setDeps({
+    now: () => 100_000,
+    readSessions: async () => [chat],
+    readServiceChats: () => new Set(['service']),
+    readTitles: async () => [],
+    logs: { read: () => info() },
+    tabs: { read: async () => profile(SITE, { [SITE]: chat.sessionId }) },
+    sleep: async () => {},
+    openBotChat: async (bot, id) => void opened.push(`${bot}:${id}`),
+    index: {
+      status: async () => ({ enabled: true, building: true, left: 300 }),
+      ask: async (query, _cursor, signal) => {
+        if (hold) await hold
+        if (signal.aborted) throw new Error('aborted')
+        return {
+          kind: 'results', cursor: null, route: 'or', repaired: [], partial: false,
+          hits: query !== 'семена' ? [] : [
+            found({ sessionId: chat.nativeId, chatId: chat.sessionId, workspaceId: SITE, updatedAt: 9 }),
+            found({ sessionId: 'n2', chatId: BOT_CHAT, workspaceId: 'folder:bot', title: 'Чат бота', updatedAt: 8 }),
+            found({ sessionId: 'n3', cwd: '/Users/me/old-shop', title: 'Терминал', resume: 'codex resume n3', updatedAt: 7 }),
+            found({ sessionId: 'n4', chatId: 'service', title: 'Служебный' })
+          ]
+        }
+      }
+    }
+  })
+  const worker = await mountWorker(main, {
+    host: mockHost({
+      results: {
+        'workspace.list': {
+          workspaces: [
+            { id: SITE, kind: 'worktree', name: 'master', project: 'Сайт', path: '/Users/me/site', branch: 'master', hostId: 'local' },
+            { id: 'folder:bot', kind: 'folder', name: 'Орк', project: null, path: '/Users/me/.orca/bots/bot', branch: null, hostId: null }
+          ],
+          truncated: false
+        },
+        'agents.list': { agents: [] },
+        'workspace.open': { opened: true }
+      }
+    })
+  })
+  const ask = (query: string, client = 'p') => worker.request('search.run', { query, client, limit: 50 })
+  const answer = await ask('семена')
+  assert.deepEqual(
+    answer.hits.map((item) => [item.title, item.project, item.bot, item.open]),
+    [
+      ['Каталог товаров', 'Сайт', null, 'row'],
+      ['Чат бота', null, 'Орк', 'bot'],
+      ['Терминал', 'old-shop', null, 'closed']
+    ]
+  )
+  assert.deepEqual([answer.total, answer.building], [3, 300])
+  assert.deepEqual(await worker.request('search.open', { id: BOT_CHAT, bot: 'Орк' }), { opened: true, already: false })
+  // Чат уже на экране: открывать нечего, и воркер так и отвечает.
+  assert.deepEqual(await worker.request('search.open', { id: chat.sessionId, bot: null }), { opened: true, already: true })
+  assert.deepEqual(opened, [`Орк:${BOT_CHAT}`])
+  assert.equal((await worker.request('search.open', { id: 'n3', bot: null })).closed, true)
+  assert.equal((await worker.request('search.open', { id: BOT_CHAT, bot: '--all' })).closed, true)
+
+  let release = (): void => {}
+  hold = new Promise((resolve) => (release = resolve))
+  const first = ask('семена')
+  const other = ask('семена', 'другое окно')
+  const second = ask('семена')
+  release()
+  assert.equal((await first).state, 'cancelled')
+  assert.deepEqual([(await second).total, (await other).total], [3, 3])
+  // Ни запрос, ни найденное не попали в хранилище, журнал и события.
+  assert.ok(!/семена|Терминал/.test(JSON.stringify([worker.host.data(), worker.logs, worker.posts])))
+  await worker.deactivate()
+})
+
+test('горячая клавиша показывает панель; отказ Orca — словами', async () => {
+  let refusal: string | null = null
+  let shown = 0
+  main.setDeps({
+    openPanel: async () => {
+      if (refusal) throw new Error(refusal)
+      shown++
+    }
+  })
+  const worker = await mountWorker(main, { host: botHost() })
+  assert.equal(await worker.command('search'), undefined)
+  assert.equal(shown, 1)
+  refusal = 'нет открытого пространства'
+  assert.equal(await worker.command('search'), 'Панель «Кэш сессий» не открылась: нет открытого пространства')
   await worker.deactivate()
 })

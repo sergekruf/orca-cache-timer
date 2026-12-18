@@ -4,20 +4,25 @@ import re
 import sys
 from pathlib import Path
 
-demo = (Path(sys.argv[1]) / 'panel.html').read_text()
-style = re.search(r'<style>(.*?)</style>', demo, re.S).group(1)
-body = re.search(r'<body>(.*)</body>', demo, re.S).group(1)
-
-# Тёмная тема Orca вместо светлой демо-темы; стили панели переносятся в shadow DOM.
-style = re.sub(r':root \{ --orca-foreground.*?\}', '', style, count=1, flags=re.S)
-style = style.replace(':root {', ':host {').replace('html.dark {', ':host {')
-style = style.replace('body {', '.pbody {')
 DARK = (':host { --orca-foreground: #e8eaed; --orca-background: #131417; --orca-card: #1a1c20;'
         ' --orca-border: #2c2f36; --orca-muted-foreground: #8d939e; --orca-accent: #23262c;'
         ' --orca-ring: #58a6ff; display: block; }')
-panel = (f'<template shadowrootmode="open"><style>{style}{DARK}'
-         '.state.working { animation: none; }</style>'
-         f'<div class="pbody">{body}</div></template>')
+
+
+def shadow(name: str) -> str:
+    """Демо-страница в shadow DOM с тёмной темой Orca вместо светлой."""
+    demo = (Path(sys.argv[1]) / name).read_text()
+    style = re.search(r'<style>(.*?)</style>', demo, re.S).group(1)
+    body = re.search(r'<body>(.*)</body>', demo, re.S).group(1)
+    style = re.sub(r':root \{ --orca-foreground.*?\}', '', style, count=1, flags=re.S)
+    style = style.replace(':root {', ':host {').replace('html.dark {', ':host {')
+    style = style.replace('body {', '.pbody {')
+    return (f'<template shadowrootmode="open"><style>{style}{DARK}'
+            '.state.working { animation: none; }</style>'
+            f'<div class="pbody">{body}</div></template>')
+
+
+panel = shadow('panel.html')
 
 BASE = '''
 * { box-sizing: border-box; }
@@ -51,10 +56,10 @@ def page(css: str, html: str, script: str = '') -> str:
     return (f'<!doctype html><html lang="ru"><meta charset="utf-8"><style>{BASE}{css}</style>'
             f'<body>{html}<script>{script}</script></body></html>')
 
-def frame(width: int, zoom: float) -> str:
+def frame(width: int, zoom: float, content: str = panel) -> str:
     return (f'<div class="frame" style="zoom:{zoom}"><div class="bar"><i></i><i></i><i></i>'
             f'<span>Orca · правая панель</span></div>'
-            f'<div id="panel" style="width:{width}px">{panel}</div></div>')
+            f'<div id="panel" style="width:{width}px">{content}</div></div>')
 
 # Обложка 1600×1000.
 cover = page('''
@@ -65,7 +70,7 @@ h1 { font-size: 104px; }
 .agents { font-size: 23px; }
 ''', f'''<div class="stage"><div class="glow"></div>
 <div class="text"><div class="eyebrow">Плагин для Orca</div><h1>Кэш<br>сессий</h1>
-<p class="lead">Сколько ещё жив кэш промпта у&nbsp;каждой агентной сессии, какие чаты не&nbsp;прочитаны и&nbsp;кто отвечает сейчас.</p>
+<p class="lead">Сколько ещё жив кэш промпта у&nbsp;каждой агентной сессии, какие чаты не&nbsp;прочитаны, и&nbsp;поиск по&nbsp;всем чатам.</p>
 <div class="agents"><b>Claude</b> · <b>Codex</b> · <b>DeepSeek</b></div></div>
 {frame(500, 1.36)}</div>''')
 
@@ -114,12 +119,29 @@ const root = document.getElementById('panel').shadowRoot;
 const keep = new Set(['a', 'c', 'f']);
 root.querySelectorAll('.session').forEach((el) => { if (!keep.has(el.dataset.id)) el.remove(); });
 root.querySelectorAll('details').forEach((el) => el.remove());
-root.querySelectorAll('.group, #brands').forEach((el) => el.remove());
+root.querySelectorAll('.group, #brands, .searchbar').forEach((el) => el.remove());
 root.getElementById('unread').textContent = 'непрочитанных 1';
 root.getElementById('warm').textContent = 'тёплых 2 из 3';
 ''')
+
+# Скриншот 3: поиск.
+shot_search = page('''
+.stage { padding: 0 76px; gap: 64px; }
+h1 { font-size: 50px; margin-bottom: 14px; }
+.lead { font-size: 21px; margin: 0 0 34px; }
+ul { display: grid; gap: 18px; font-size: 18px; }
+''', f'''<div class="stage"><div class="glow"></div>
+<div class="text"><h1>Поиск по&nbsp;всем чатам</h1>
+<p class="lead">По&nbsp;названиям и&nbsp;тексту, вместе с&nbsp;закрытыми.</p>
+<ul>
+<li><span><b>Только на&nbsp;вашем компьютере.</b> Ищет индекс самой Orca, без&nbsp;нейросетей.</span></li>
+<li><span><b>Ничего не&nbsp;хранит.</b> Запросы и&nbsp;найденное не&nbsp;сохраняются и&nbsp;не&nbsp;отправляются.</span></li>
+<li><span><b>Формы слов.</b> «Салфетка», «салфетки» и&nbsp;«салфеток» дают один список.</span></li>
+</ul></div>
+{frame(500, 1.2, shadow('search.html'))}</div>''')
 
 out = Path(sys.argv[1])
 (out / 'cover.html').write_text(cover)
 (out / 'shot-panel.html').write_text(shot_panel)
 (out / 'shot-row.html').write_text(shot_row)
+(out / 'shot-search.html').write_text(shot_search)

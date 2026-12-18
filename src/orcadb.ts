@@ -8,6 +8,7 @@ import { execFile } from 'node:child_process'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import type { TitledChat } from './search'
 
 export type OrcaSession = {
   sessionId: string
@@ -110,6 +111,68 @@ function queryCli(file: string, sql: string): Promise<Row[]> {
 export async function readOrcaSessions(file = defaultOrcaDbPath()): Promise<OrcaSession[]> {
   if (!fs.existsSync(file)) throw new Error('база сессий Orca не найдена')
   return toSessions(await querySqlite(file, QUERY))
+}
+
+/** Все чаты Orca с названием, и закрытые: для поиска по названиям. */
+const TITLES_QUERY = `
+select session_id as chatId,
+       adopted_native_id as nativeId,
+       json_extract(record_json, '$.provider') as agent,
+       json_extract(record_json, '$.conversationName') as title,
+       json_extract(record_json, '$.location.workspaceId') as workspaceId,
+       json_extract(record_json, '$.updatedAt') as updatedAt
+from agent_session_records
+where json_extract(record_json, '$.conversationName') <> ''`
+
+export async function readOrcaTitles(file = defaultOrcaDbPath()): Promise<TitledChat[]> {
+  if (!fs.existsSync(file)) throw new Error('база сессий Orca не найдена')
+  return toTitles(await querySqlite(file, TITLES_QUERY))
+}
+
+export function toTitles(rows: readonly Row[]): TitledChat[] {
+  const chats: TitledChat[] = []
+  for (const row of rows) {
+    const chatId = text(row.chatId)
+    const agent = text(row.agent)
+    const title = text(row.title)
+    if (!chatId || !agent || !title) continue
+    const updatedAt = typeof row.updatedAt === 'number' ? row.updatedAt : null
+    chats.push({ chatId, nativeId: text(row.nativeId), agent, title, workspaceId: text(row.workspaceId), updatedAt })
+  }
+  return chats
+}
+
+type ServiceRuns = { runs?: unknown; pastSessionIds?: unknown } | null | undefined
+
+/**
+ * Id служебных чатов Orca: ночной уборки памяти бота («Tidy-up») и обзора дел («Look around»).
+ * Orca ведёт их список в `bot-look-around.json` рядом с базой сессий и по нему же не показывает
+ * эти чаты в `orca bot chats` и отказывается их открывать. По названию судить нельзя: так же
+ * может назвать свой чат владелец.
+ */
+export function parseServiceChats(value: unknown): Set<string> {
+  const ids = new Set<string>()
+  const collect = (entry: ServiceRuns): void => {
+    const runs = Array.isArray(entry?.runs) ? entry.runs.map((run) => (run as { sessionId?: unknown } | null)?.sessionId) : []
+    const past = Array.isArray(entry?.pastSessionIds) ? entry.pastSessionIds : []
+    for (const id of [...runs, ...past]) if (typeof id === 'string' && id) ids.add(id)
+  }
+  const bots = (value as { bots?: unknown } | null)?.bots
+  if (!bots || typeof bots !== 'object') return ids
+  for (const bot of Object.values(bots) as (ServiceRuns & { tidyUp?: ServiceRuns })[]) {
+    collect(bot)
+    collect(bot?.tidyUp)
+  }
+  return ids
+}
+
+/** Служебные чаты Orca; если список не прочитать, он пуст: лучше лишняя карточка, чем пропавший чат. */
+export function readServiceChats(file = path.join(path.dirname(defaultOrcaDbPath()), 'bot-look-around.json')): Set<string> {
+  try {
+    return parseServiceChats(JSON.parse(fs.readFileSync(file, 'utf8')))
+  } catch {
+    return new Set()
+  }
 }
 
 /** Запрос к базе SQLite только на чтение: встроенным модулем Node, а без него — через sqlite3. */

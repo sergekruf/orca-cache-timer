@@ -25,11 +25,11 @@ const now = Date.now()
 const idle = { failure: null, oldOpen: false }
 
 test('строка сессии: логотип, проект, таймер; ниже вкладка чата; ниже пространство, модель, TTL и кэш', () => {
-  const html = sessionHtml(row({ id: 'b', title: '📊 Аналитика' }), now)
+  const html = sessionHtml(row({ id: 'b', title: '🔔 Уведомления' }), now)
   assert.match(html, /^<button class="session" data-id="b">/)
   assert.match(html, /<span class="brand" title="Claude · агент Claude"><svg class="logo"/)
   assert.match(html, /<span class="title" title="Интернет-магазин">Интернет-магазин<\/span>/)
-  assert.match(html, /<span class="chat" title="📊 Аналитика">📊 Аналитика<\/span><span class="meta">/)
+  assert.match(html, /<span class="chat" title="🔔 Уведомления">🔔 Уведомления<\/span><span class="meta">/)
   assert.match(html, /<span class="timer warm">48:\d\d<\/span>/)
   assert.match(html, /<span class="place" title="master">master<\/span>/)
   assert.match(html, /claude-opus-5-5 · <span class="detail">TTL 1 ч · в кэше 187k<\/span>/)
@@ -177,7 +177,7 @@ test('загрузка, пустой список, ошибки и предуп�
   )
 })
 
-test('строка нейросетей: отвечают, тёплые, средняя нагрузка; работающие первыми и подсвечены', () => {
+test('строка нейросетей: отвечают, тёплые, средняя нагрузка; работающие первыми, признак — только точка', () => {
   const chips = brandChips(mixed, now)
   assert.deepEqual(
     chips.map((c) => [c.brand, c.working, c.warm, c.total, c.avg]),
@@ -189,7 +189,7 @@ test('строка нейросетей: отвечают, тёплые, сре�
     ]
   )
   const html = panelHtml({ ...idle, snapshot: mixed }, now)
-  assert.match(html, /<\/header><div class="brands" id="brands"><button class="chip on" data-brand="claude" aria-pressed="false" title="Claude\n● отвечают сейчас: 1\n○ кэш жив: 3 из 5\n⌀ средняя нагрузка: 1,4 — столько сессий Claude в среднем отвечали одновременно за последние 60 мин\. /)
+  assert.match(html, /<\/header><div class="brands" id="brands"><button class="chip" data-brand="claude" aria-pressed="false" title="Claude\n● отвечают сейчас: 1\n○ кэш жив: 3 из 5\n⌀ средняя нагрузка: 1,4 — столько сессий Claude в среднем отвечали одновременно за последние 60 мин\. /)
   assert.match(html, /<span class="n run"><span class="state working"><\/span>1<\/span><span class="n warm"><span class="ring"><\/span>3<\/span><span class="n avg">⌀1,4<\/span>/)
   assert.match(html, /<button class="chip" data-brand="deepseek" aria-pressed="false" title="DeepSeek[^"]*Нажмите, чтобы оставить только DeepSeek"><svg[^]*?<span class="n run"><span class="dot"><\/span>0<\/span>/)
 })
@@ -230,19 +230,19 @@ test('фильтр «тёплые»: остаются живой кэш, дис�
   const state = { ...idle, snapshot: mixed, warmOnly: true }
   assert.deepEqual(visible(state, now), { fresh: mixed.rows.filter((r) => ['a', 'b', 'c', 'd', 'e', 'k'].includes(r.id)), old: [] })
   const html = panelHtml(state, now)
-  assert.match(html, /<button class="pill warm on" id="warm" aria-pressed="true" title="Показаны только тёплые[^"]*"><svg/)
+  assert.match(html, /<button class="pill warm on" id="warm" aria-pressed="true" title="Показаны только тёплые[^"]*"><svg class="check"/)
   assert.match(html, /тёплых 4 из 5<\/button>/)
   assert.ok(!html.includes('data-id="f"') && !html.includes('data-id="g"') && !html.includes('id="old"'))
   const stale = row({ id: 's', title: 'Старый', agent: 'dsh', model: 'deepseek-v4', cache: 'hours', ttlMs: null, lastAt: now - 3 * 24 * 3_600_000 })
   assert.ok(isHot(stale, now))
   assert.deepEqual(visible({ ...idle, snapshot: snapshot([stale]), warmOnly: true }, now), { fresh: [], old: [] })
   const cold = panelHtml({ ...idle, snapshot: snapshot([mixed.rows[5]]), warmOnly: true }, now)
-  assert.match(cold, /<strong>Тёплых сессий нет<\/strong><span>Снимите фильтр: нажмите «тёплых» в шапке\.<\/span>/)
+  assert.match(cold, /<strong>Тёплых сессий нет<\/strong><span>Нажмите «Сбросить»/)
 })
 
 test('фильтр по нейросети: чип нажат, в списке только её сессии; чип не пропадает без сессий', () => {
   const html = panelHtml({ ...idle, snapshot: mixed, brand: 'openai' }, now)
-  assert.match(html, /<button class="chip picked" data-brand="openai" aria-pressed="true" title="OpenAI[^"]*показать все нейросети">/)
+  assert.match(html, /<button class="chip picked" data-brand="openai" aria-pressed="true" title="OpenAI[^"]*показать все нейросети"><svg class="check"/)
   assert.deepEqual(visible({ ...idle, snapshot: mixed, brand: 'openai' }, now).fresh.map((r) => r.id), ['d'])
   assert.deepEqual(
     visible({ ...idle, snapshot: mixed, brand: 'claude', warmOnly: true }, now).fresh.map((r) => r.id),
@@ -273,7 +273,7 @@ test('фильтр «непрочитанные»: счётчик в шапке,
   assert.equal(unreadCount(marked.rows), 4)
   assert.match(panelHtml({ ...idle, snapshot: marked }, now), /<button class="pill has-unread" id="unread" aria-pressed="false"[^>]*>непрочитанных 4<\/button>/)
   assert.equal(unreadPillHtml(0, false).includes('has-unread'), false)
-  assert.match(unreadPillHtml(2, true), /class="pill has-unread on unread-on" id="unread" aria-pressed="true"[^>]*><svg[^]*непрочитанных 2/)
+  assert.match(unreadPillHtml(2, true), /class="pill has-unread on" id="unread" aria-pressed="true"[^>]*><svg[^]*непрочитанных 2/)
 
   // Карточка бота со своим значком, если внутри есть непрочитанный чат.
   const all = panelHtml({ ...idle, snapshot: marked }, now)
@@ -294,7 +294,7 @@ test('фильтр «непрочитанные»: счётчик в шапке,
   assert.ok(!codex.includes('data-id="p1"') && !codex.includes('data-bot="Помощник"'))
 
   const none = panelHtml({ ...idle, snapshot: bots, unreadOnly: true }, now)
-  assert.match(none, /<strong>Непрочитанных нет<\/strong><span>Снимите фильтр: нажмите «непрочитанных» в шапке.<\/span>/)
+  assert.match(none, /<strong>Непрочитанных нет<\/strong><span>Нажмите «Сбросить»/)
   assert.match(none, /id="unread" aria-pressed="true"/)
 })
 
@@ -353,4 +353,25 @@ test('блок SSH: видно состояние, серверы можно у�
   assert.match(on, /data-ssh-remove="demo@example.com"/)
   assert.match(on, /Выключить опрос/)
   assert.match(on, /a&lt;b/)
+})
+
+test('работает и выбран — разные признаки: точка и заливка с галочкой, во всех четырёх сочетаниях', () => {
+  const chips = (brand: 'claude' | 'openai' | null) => {
+    const html = brandsHtml(mixed, now, brand)
+    return (kind: string) => new RegExp(`<button class="([^"]*)" data-brand="${kind}" aria-pressed="(\\w+)"[^]*?</button>`).exec(html) ?? []
+  }
+  const about = ([html = '', cls, pressed]: string[]) => [cls, pressed, html.includes('class="check"'), html.includes('state working')]
+  assert.deepEqual(about(chips(null)('claude')), ['chip', 'false', false, true])
+  assert.deepEqual(about(chips('claude')('claude')), ['chip picked', 'true', true, true])
+  assert.deepEqual(about(chips(null)('openai')), ['chip', 'false', false, false])
+  assert.deepEqual(about(chips('openai')('openai')), ['chip picked', 'true', true, false])
+})
+
+test('пока фильтр включён, видно, что показана часть списка, и есть «Сбросить»', () => {
+  assert.ok(!panelHtml({ ...idle, snapshot: mixed }, now).includes('filterbar'))
+  const total = mixed.rows.length
+  const one = panelHtml({ ...idle, snapshot: mixed, brand: 'openai' }, now)
+  assert.match(one, new RegExp(`<strong>Только OpenAI</strong> · 1 из ${total}</span><button id="reset-filters"[^>]*>Сбросить<`))
+  const many = panelHtml({ ...idle, snapshot: mixed, brand: 'claude', warmOnly: true, unreadOnly: true }, now)
+  assert.match(many, /<strong>Только Claude \+ тёплые \+ непрочитанные<\/strong> · 0 из/)
 })

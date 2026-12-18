@@ -5,7 +5,7 @@ set -eu
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-DEMO_HTML="$tmp/panel.html" orca plugin test . --json >/dev/null
+DEMO_HTML="$tmp/panel.html" DEMO_SEARCH_HTML="$tmp/search.html" orca plugin test . --json >/dev/null
 python3 scripts/catalog-images.py "$tmp"
 chrome="${CHROME:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}"
 shot() { # страница, файл, ширина, высота, масштаб
@@ -15,4 +15,5 @@ shot() { # страница, файл, ширина, высота, масшта�
 shot cover cover.png 1600 1000 1
 shot shot-panel screenshot-panel.png 1280 800 2
 shot shot-row screenshot-row.png 1280 800 2
+shot shot-search screenshot-search.png 1280 800 2
 ls -l docs/cover.png docs/screenshot-*.png

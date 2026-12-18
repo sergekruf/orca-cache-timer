@@ -32,6 +32,9 @@ export function failureOf(stdout: string, error: ExecError | null): string | nul
   return error.message.split('\n')[0] || 'CLI Orca завершился с ошибкой'
 }
 
+/** Отказ `orca bot chats open`: такого чата у бота больше нет (закрыт, удалён или служебный). */
+export const isNoChat = (reason: string): boolean => /\bhas no chat\b/.test(reason)
+
 /** Запускает CLI Orca с `--json`; бросает ошибку с причиной, если команда не удалась. */
 async function runOrca(args: string[], exec: Run): Promise<void> {
   for (const bin of ORCA_BINS) {
@@ -47,6 +50,18 @@ async function runOrca(args: string[], exec: Run): Promise<void> {
 export async function openBotChat(bot: string, chatId: string, exec: Run = run): Promise<void> {
   await runOrca(['bot', 'chats', 'open', chatId, '--bot', bot, '--focus', '--json'], exec)
 }
+
+/** Показать панель плагина справа (`orca plugin open`): развернёт правую панель, если она свёрнута. */
+export async function openPanel(pluginKey: string, exec: Run = run): Promise<void> {
+  await runOrca(['plugin', 'open', pluginKey, '--panel', 'cache-timer', '--environment=local', '--json'], exec)
+}
+
+/**
+ * Под каким ключом плагин установлен: `local.cache-timer` из папки, `sergekruf.cache-timer` с GitHub.
+ * Orca его воркеру не сообщает, но кладёт плагин в `plugins/<ключ>/<хеш>/`.
+ */
+export const pluginKeyOf = (file: string): string =>
+  /[\\/]plugins[\\/]([\w-]+\.cache-timer)[\\/]/.exec(file)?.[1] ?? 'local.cache-timer'
 
 /**
  * Селектор CLI для id пространства из host API: `identity:…` и `folder:…` CLI понимает как есть,

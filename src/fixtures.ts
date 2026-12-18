@@ -34,7 +34,7 @@ export const snapshot = (
 
 export const mixed = snapshot([
   row({ id: 'a', title: 'Каталог товаров', state: 'working', lastAt: now - 20_000 }),
-  row({ id: 'b', title: '📊 Аналитика' }),
+  row({ id: 'b', title: '🔔 Уведомления' }),
   row({
     id: 'c',
     title: 'Короткий кэш',
@@ -57,7 +57,7 @@ export const mixed = snapshot([
   }),
   row({
     id: 'e',
-    title: 'Утренняя сводка',
+    title: 'Погода на неделю',
     project: null,
     workspace: 'Бот поддержки',
     agent: 'dsh',

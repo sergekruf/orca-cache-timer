@@ -2,14 +2,15 @@
 // Orca ничего не пишет; единственное, что он меняет в Orca, — отметку «не прочитано» у
 // пространства, когда её ставят или снимают из панели.
 import type { OrcaWorkerApi } from 'orca/worker'
-import { activeTabOf, sessionOfTab, TabsReader } from './active'
-import { openBotChat, setWorkspaceUnread } from './botcli'
+import { activeTabOf, sessionOfTab, tabIsGone, TabsReader, type TabsState } from './active'
+import { isNoChat, openBotChat, openPanel, pluginKeyOf, setWorkspaceUnread } from './botcli'
 import { LoadTracker } from './load'
 import { LogReader, type CacheInfo } from './logs'
-import { readOrcaSessions, type OrcaSession } from './orcadb'
+import { readOrcaSessions, readOrcaTitles, readServiceChats, type OrcaSession } from './orcadb'
 import { readRemote, type Exec, type RemoteResult } from './remote'
+import { orcaIndex, SearchAborted, searchChats, type Found, type Index, type TitledChat } from './search'
 import { parseAddress, parseSettings, SSH_KEY, SSH_OFF } from './ssh-settings'
-import type { AgentState, CurrentChat, SessionRow, SessionsSnapshot, SshSettings } from './protocol'
+import type { AgentState, CurrentChat, SearchAnswer, SearchHit, SessionRow, SessionsSnapshot, SshSettings } from './protocol'
 
 /** Логи перечитываются не чаще этого. */
 export const MIN_READ_INTERVAL = 10_000
@@ -44,10 +45,18 @@ type HostAgent = {
 export type WorkerDeps = {
   logs?: Pick<LogReader, 'read'>
   readSessions?: () => Promise<OrcaSession[]>
+  /** Id служебных чатов Orca: их не открыть, в панели они не нужны. */
+  readServiceChats?: () => Set<string>
+  /** Полнотекстовый индекс Orca (`orca search`). */
+  index?: Index
+  /** Названия всех чатов Orca, и закрытых. */
+  readTitles?: () => Promise<TitledChat[]>
   /** Запуск ssh и CLI Orca при опросе серверов. */
   exec?: Exec
   /** Открыть чат бота во вкладке (`orca bot chats open`); бросает ошибку с причиной. */
   openBotChat?: (bot: string, chatId: string) => Promise<void>
+  /** Показать эту панель (`orca plugin open`); бросает ошибку с причиной. */
+  openPanel?: () => Promise<void>
   /** Отметка «не прочитано» у пространства (`orca worktree set --unread|--read`). */
   setWorkspaceUnread?: (workspaceId: string, unread: boolean) => Promise<void>
   /** Активные вкладки из профиля Orca. */
@@ -68,6 +77,10 @@ const code = (error: unknown): string | null =>
 /** Папка бота Orca: `~/.orca/bots/<бот>` (на Windows с обратными слешами). */
 export const isBotFolder = (kind: string, folder: string): boolean =>
   kind === 'folder' && /[\\/]\.orca[\\/]bots[\\/][^\\/]+[\\/]?$/.test(folder)
+
+/** Имя папки бота из пути сессии: `~/.orca/bots/<бот>/…`. */
+export const botOfFolder = (folder: string | null): string | null =>
+  /[\\/]\.orca[\\/]bots[\\/]([^\\/]+)/.exec(folder ?? '')?.[1] ?? null
 
 /** `structured-agent-session-<id сессии Orca>:<вкладка>` → id сессии Orca. */
 export function chatIdFromPaneKey(paneKey: string): string | null {
@@ -155,9 +168,16 @@ export const FOCUS_TRUST = 4000
 const OPEN_CHECKS = 16
 const OPEN_CHECK_INTERVAL = 250
 
+/**
+ * Профиль Orca отстаёт от базы на 1–2 с, поэтому у чата, который меняли недавно, отсутствие
+ * вкладки в профиле ещё ничего не значит.
+ */
+export const TAB_GRACE = 60_000
+
 export default function activate(orca: OrcaWorkerApi): void {
   const logs = deps.logs ?? new LogReader()
   const readSessions = deps.readSessions ?? (() => readOrcaSessions())
+  const serviceChats = deps.readServiceChats ?? (() => readServiceChats())
   const now = deps.now ?? (() => Date.now())
   const exec = deps.exec
   const openChat = deps.openBotChat ?? openBotChat
@@ -195,6 +215,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   const botChats = new Set<string>()
   /** Id чатов Orca на этом компьютере (не терминалов): их вкладка видна в профиле Orca. */
   const localChats = new Set<string>()
+
+  /** Чаты, которые при клике оказались закрыты, и когда: скрыты, пока не изменятся в базе снова. */
+  const closedChats = new Map<string, number>()
 
   const tracker = new LoadTracker()
   let snapshot: SessionsSnapshot | null = null
@@ -323,6 +346,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     bot: workspace?.bot ? workspace.name : null
   })
 
+  /** Чат нельзя открыть: при клике оказался закрыт или у него точно нет вкладки. */
+  function isGone(chat: OrcaSession, open: TabsState | null, at: number): boolean {
+    const closedAt = closedChats.get(chat.sessionId)
+    if (closedAt !== undefined) {
+      if ((chat.updatedAt ?? 0) <= closedAt) return true
+      closedChats.delete(chat.sessionId)
+    }
+    if (!open || chat.updatedAt === null || at - chat.updatedAt < TAB_GRACE) return false
+    return tabIsGone(open, chat.sessionId, chat.workspaceId)
+  }
+
   async function build(): Promise<SessionsSnapshot> {
     const warnings: string[] = []
     const startedAt = now()
@@ -341,12 +375,25 @@ export default function activate(orca: OrcaWorkerApi): void {
       warnings.push(`База сессий Orca недоступна, модели чатов неизвестны: ${message(error)}`)
     }
 
+    const service = serviceChats()
+    // Профиль не прочитан — вкладки не проверить, показываем все чаты.
+    const open = await tabs.read().then(
+      ({ state }) => state,
+      () => null
+    )
+
     botChats.clear()
     localChats.clear()
     const rows: { row: SessionRow; sortAt: number }[] = []
     // Id, по которым строка уже есть: id чата, id сессии агента, id терминала.
-    const seen = new Set<string>()
+    // Служебные чаты и чаты без вкладки тоже здесь, иначе они вернутся строкой агента из host API.
+    const seen = new Set<string>(service)
     for (const chat of chats) {
+      if (service.has(chat.sessionId) || isGone(chat, open, startedAt)) {
+        seen.add(chat.sessionId)
+        if (chat.nativeId) seen.add(chat.nativeId)
+        continue
+      }
       // Host API может отдать одну сессию несколькими агентами: все они — этот чат.
       const agent = hostAgents.find(
         (a) => a.sessionId && (a.sessionId === chat.sessionId || a.sessionId === chat.nativeId)
@@ -482,7 +529,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  orca.panels.handle('sessions.list', async () => {
+  const currentSnapshot = async (): Promise<SessionsSnapshot> => {
     if (snapshot && now() < snapshot.nextReadAt) return snapshot
     building ??= build()
       .then((fresh) => (snapshot = fresh))
@@ -490,6 +537,111 @@ export default function activate(orca: OrcaWorkerApi): void {
         building = null
       })
     return building
+  }
+  orca.panels.handle('sessions.list', currentSnapshot)
+
+  /** Открытая на этом компьютере сессия из списка: чат, терминал или чат бота с вкладкой. */
+  const openRow = (id: string): SessionRow | null => snapshot?.rows.find((r) => r.id === id && !r.host) ?? null
+
+  function toHit(found: Found): SearchHit {
+    const id = found.chatId ?? found.sessionId
+    const row = openRow(id)
+    const workspace =
+      findWorkspace(found.workspaceId) ?? workspaces.find((w) => found.cwd !== null && w.path === found.cwd) ?? null
+    // CLI открывает чат по имени бота; имя его папки — другое, по нему можно только подписать строку.
+    const named = row?.bot ?? (workspace?.bot ? workspace.name : null)
+    const bot = named ?? botOfFolder(found.cwd)
+    const folder = (found.cwd ?? found.workspaceId?.split('::')[1])?.split(/[\\/]/).filter(Boolean).pop() ?? null
+    return {
+      id,
+      title: row?.title ?? found.title,
+      agent: found.agent,
+      project: bot ? null : (workspace?.project ?? workspace?.name ?? folder),
+      bot,
+      at: found.updatedAt,
+      snippets: found.snippets,
+      copies: found.copies,
+      open: row && (row.workspaceId || row.bot) ? 'row' : named && found.chatId ? 'bot' : 'closed',
+      resume: found.resume
+    }
+  }
+
+  const index = deps.index ?? orcaIndex()
+  const readTitles = deps.readTitles ?? (() => readOrcaTitles())
+  /** Идущий поиск каждой панели: новый запрос обрывает прежний. */
+  const searches = new Map<string, AbortController>()
+
+  // Запрос и найденное нигде не остаются: ни в хранилище плагина, ни в журнале, ни в памяти воркера.
+  orca.panels.handle('search.run', async ({ query, client, limit }): Promise<SearchAnswer> => {
+    const none = { hits: [], total: 0, partial: false, broken: false, repaired: [], forms: [], building: null, reason: null }
+    searches.get(client)?.abort()
+    const stop = new AbortController()
+    searches.set(client, stop)
+    try {
+      // Снимок — чтобы знать, какие чаты открыты и как названы проекты. Без него поиск тоже работает.
+      const [chats, status] = await Promise.all([
+        readTitles().catch(() => [] as TitledChat[]),
+        index.status(stop.signal).catch(() => null),
+        snapshot ? null : currentSnapshot().catch(() => null)
+      ])
+      const result = await searchChats({
+        query,
+        index,
+        chats,
+        service: serviceChats(),
+        isOpen: (id) => openRow(id) !== null,
+        signal: stop.signal
+      })
+      return {
+        state: result.state,
+        hits: result.found.slice(0, Math.max(1, Math.min(500, limit))).map(toHit),
+        total: result.found.length,
+        partial: result.partial,
+        broken: result.broken,
+        repaired: result.repaired,
+        forms: result.forms,
+        building: status?.building ? status.left : null,
+        reason: result.reason
+      }
+    } catch (error) {
+      if (error instanceof SearchAborted || stop.signal.aborted) return { ...none, state: 'cancelled' }
+      return { ...none, state: 'failed', reason: message(error) }
+    } finally {
+      if (searches.get(client) === stop) searches.delete(client)
+    }
+  })
+
+  // Горячая клавиша только показывает панель: поставить в неё курсор Orca плагину не даёт (проверено
+  // на 1.4.312, он остаётся в поле чата).
+  const showPanel = deps.openPanel ?? (() => openPanel(pluginKeyOf(import.meta.url)))
+  orca.commands.register('search', async () => {
+    try {
+      await showPanel()
+      return undefined
+    } catch (error) {
+      // Строку Orca покажет как есть.
+      return `Панель «Кэш сессий» не открылась: ${message(error)}`
+    }
+  })
+
+  orca.panels.handle('search.open', async ({ id, bot }) => {
+    // Чат уже на экране: для владельца клик ничего не меняет, и панель должна так и сказать.
+    const already = await currentChat().then(
+      (chat) => chat?.sessionId === id,
+      () => false
+    )
+    if (openRow(id)) {
+      const answer = await openSession(id)
+      return answer.opened ? { ...answer, already } : answer
+    }
+    if (!bot || bot.startsWith('-') || !/^[0-9a-f-]{36}$/i.test(id)) return { opened: false, closed: true }
+    try {
+      await openChat(bot, id)
+      invalidate()
+      return { opened: true, already }
+    } catch (error) {
+      return { opened: false, closed: isNoChat(message(error)), reason: message(error) }
+    }
   })
 
   /** Следующий запрос панели соберёт снимок заново: отметки поменялись. */
@@ -553,7 +705,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     return `пространство открыто, но на другой вкладке. Выберите «${row.title}» во вкладках или слева в проектах`
   }
 
-  orca.panels.handle('sessions.open', async ({ id }) => {
+  /** Чата больше нет: панель скажет об этом, а следующий снимок соберётся уже без карточки. */
+  function chatClosed(id: string): { opened: false; closed: true; reason: string } {
+    closedChats.set(id, now())
+    invalidate()
+    return { opened: false, closed: true, reason: 'Чат закрыт' }
+  }
+
+  async function openSession(id: string): Promise<{ opened: boolean; reason?: string; closed?: boolean }> {
     const row = snapshot?.rows.find((r) => r.id === id)
     if (row?.bot && botChats.has(row.id)) {
       try {
@@ -561,7 +720,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         await markOpened(row)
         return { opened: true }
       } catch (error) {
-        return { opened: false, reason: message(error) }
+        return isNoChat(message(error)) ? chatClosed(row.id) : { opened: false, reason: message(error) }
       }
     }
     if (!row?.workspaceId) return { opened: false, reason: 'Рабочее пространство не найдено' }
@@ -573,14 +732,20 @@ export default function activate(orca: OrcaWorkerApi): void {
       } else if (localChats.has(row.id)) {
         // `workspace.open` показывает пространство на той вкладке, что была в нём последней.
         const failure = await chatFailure(row)
-        if (failure) return { opened: false, reason: failure }
+        if (failure) {
+          // Не тот чат на экране: его вкладку могли закрыть уже после обновления панели.
+          const chats = await readSessions().catch(() => null)
+          if (chats && !chats.some((chat) => chat.sessionId === row.id)) return chatClosed(row.id)
+          return { opened: false, reason: failure }
+        }
       }
       await markOpened(row)
       return { opened: true }
     } catch (error) {
       return { opened: false, reason: message(error) }
     }
-  })
+  }
+  orca.panels.handle('sessions.open', ({ id }) => openSession(id))
 
   orca.panels.handle('sessions.mark', async ({ ids, unread }) => {
     await marksLoaded

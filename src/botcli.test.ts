@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { failureOf, openBotChat, ORCA_BINS, setWorkspaceUnread, workspaceSelector } from './botcli'
+import { failureOf, isNoChat, openBotChat, openPanel, ORCA_BINS, pluginKeyOf, setWorkspaceUnread, workspaceSelector } from './botcli'
 
 test('ответ CLI: ok — открыто, иначе причина от Orca, без JSON — по коду выхода', () => {
   assert.equal(failureOf('{"ok":true,"result":{}}', null), null)
@@ -52,4 +52,22 @@ test('пометка пространства: orca worktree set --unread/--read
     setWorkspaceUnread('folder:x', true, async () => ({ stdout: '{"ok":false,"error":{"message":"no worktree"}}', error: null })),
     /no worktree/
   )
+})
+
+test('отказ «нет такого чата» отличается от других ошибок', () => {
+  assert.ok(isNoChat('Помощник has no chat c-1. `orca bot chats --bot "Помощник" --all` lists them.'))
+  assert.ok(!isNoChat('No bot named Помощник'))
+  assert.ok(!isNoChat('Orca не ответила за 20 секунд'))
+})
+
+test('панель открывается под тем ключом, под которым плагин установлен', async () => {
+  const hash = 'a'.repeat(64)
+  assert.equal(pluginKeyOf(`file:///Users/me/Library/Application%20Support/orca/plugins/sergekruf.cache-timer/${hash}/src/worker.ts`), 'sergekruf.cache-timer')
+  assert.equal(pluginKeyOf('file:///Users/me/orca-cache-timer/src/worker.ts'), 'local.cache-timer')
+  const calls: string[][] = []
+  await openPanel('local.cache-timer', async (_bin, args) => {
+    calls.push(args)
+    return { stdout: '{"ok":true}', error: null }
+  })
+  assert.deepEqual(calls[0].slice(0, 5), ['plugin', 'open', 'local.cache-timer', '--panel', 'cache-timer'])
 })

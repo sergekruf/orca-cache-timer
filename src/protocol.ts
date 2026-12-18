@@ -95,6 +95,49 @@ export type SessionsSnapshot = {
  */
 export type CurrentChat = { workspaceId: string | null; sessionId: string | null }
 
+/** Строка результата поиска. */
+export type SearchHit = {
+  /** Id чата Orca, а у терминальной сессии — id сессии агента. */
+  id: string
+  title: string
+  agent: string
+  /** Проект, а без него — папка. */
+  project: string | null
+  bot: string | null
+  /** Когда беседа менялась последний раз (мс). */
+  at: number | null
+  /** Куски переписки, совпадения в [[…]]. Пусто — совпало только название. */
+  snippets: string[]
+  /** Сколько ещё копий этой беседы спрятано. */
+  copies: number
+  /**
+   * Что сделает клик: `row` — чат открыт, показать его; `bot` — чат бота, Orca вернёт ему вкладку;
+   * `closed` — закрыт, из плагина его не открыть.
+   */
+  open: 'row' | 'bot' | 'closed'
+  /** Команда, которая продолжит закрытую терминальную сессию; null — только через Orca. */
+  resume: string | null
+}
+
+export type SearchAnswer = {
+  /** `cancelled` — пришёл следующий запрос этой же панели. */
+  state: 'ok' | 'empty' | 'disabled' | 'not-ready' | 'failed' | 'cancelled'
+  hits: SearchHit[]
+  /** Сколько бесед нашлось всего: `hits` — только первые. */
+  total: number
+  /** Индекс отдал не всё: слово слишком частое. */
+  partial: boolean
+  /** Часть запросов не удалась, найдено может быть не всё: стоит повторить. */
+  broken: boolean
+  /** Точного совпадения нет, показано похожее: на эти слова индекс исправил опечатку. */
+  repaired: string[]
+  /** Формы слов запроса: по ним подсвечиваются названия. */
+  forms: string[]
+  /** Индекс Orca ещё строится: сколько файлов осталось; null — построен. */
+  building: number | null
+  reason: string | null
+}
+
 declare module 'orca' {
   interface PluginRequests {
     /** Снимок всех сессий; логи перечитываются не чаще раза в 10 с. */
@@ -103,8 +146,9 @@ declare module 'orca' {
      * Показать рабочее пространство сессии (и её терминал, если он есть), а чат бота — в его вкладке.
      * `opened` — только если на экране именно этот чат: вкладку обычного чата Orca плагинам
      * переключать не даёт, тогда `reason` говорит, что сделать.
+     * `closed` — чата больше нет: карточка исчезнет при следующем обновлении.
      */
-    'sessions.open': { input: { id: string }; output: { opened: boolean; reason?: string } }
+    'sessions.open': { input: { id: string }; output: { opened: boolean; reason?: string; closed?: boolean } }
     /**
      * Пометить сессии непрочитанными или прочитанными. Где можно — через Orca (пространство
      * становится жирным в сайдбаре), иначе пометка хранится в хранилище плагина.
@@ -112,6 +156,16 @@ declare module 'orca' {
     'sessions.mark': { input: { ids: string[]; unread: boolean }; output: { ok: boolean; reason?: string } }
     /** Изменить настройку опроса по SSH; `reason` — почему не вышло. */
     'ssh.change': { input: SshChange; output: { ssh: SshSettings; reason?: string } }
+    /**
+     * Поиск по названиям и тексту всех чатов этого компьютера через индекс Orca. `client` — id
+     * панели: её следующий запрос обрывает предыдущий. `limit` — сколько строк вернуть.
+     */
+    'search.run': { input: { query: string; client: string; limit: number }; output: SearchAnswer }
+    /** Открыть найденное; у закрытого чата `opened: false`. `already` — он и до клика был на экране. */
+    'search.open': {
+      input: { id: string; bot: string | null }
+      output: { opened: boolean; already?: boolean; reason?: string; closed?: boolean }
+    }
     /** Какой чат открыт в Orca сейчас; null — открыт не чат (настройки) или узнать не удалось. */
     'sessions.current': { output: CurrentChat | null }
   }

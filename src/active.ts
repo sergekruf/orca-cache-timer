@@ -21,6 +21,8 @@ export type TabsState = {
   groups: Record<string, { id: string; activeTabId: string | null }[]>
   /** Вкладки чатов: id вкладки → id сессии. */
   chats: Record<string, string>
+  /** Пространства, для которых в профиле есть список вкладок. */
+  listed: string[]
 }
 
 /** Части документа `workspaceSession`, нужные для активной вкладки. */
@@ -43,7 +45,7 @@ const json = (text: unknown): unknown => {
 }
 
 export function parseTabs(parts: readonly Part[]): TabsState {
-  const state: TabsState = { activeWorktreeId: null, activeGroups: {}, groups: {}, chats: {} }
+  const state: TabsState = { activeWorktreeId: null, activeGroups: {}, groups: {}, chats: {}, listed: [] }
   for (const part of parts) {
     const key = json(part.key)
     if (!Array.isArray(key)) continue
@@ -60,6 +62,7 @@ export function parseTabs(parts: readonly Part[]): TabsState {
         .filter((group): group is { id: string; activeTabId?: unknown } => typeof group?.id === 'string')
         .map((group) => ({ id: group.id, activeTabId: typeof group.activeTabId === 'string' ? group.activeTabId : null }))
     } else if (name === 'unifiedTabs' && Array.isArray(value)) {
+      state.listed.push(worktree)
       for (const tab of value as ({ id?: unknown; entityId?: unknown; contentType?: unknown } | null)[]) {
         if (tab?.contentType === 'agent-session' && typeof tab.id === 'string' && typeof tab.entityId === 'string')
           state.chats[tab.id] = tab.entityId
@@ -80,6 +83,16 @@ export function activeTabOf(state: TabsState, worktreeId: string): string | null
 /** Вкладка чата Orca → id его сессии; null — вкладка не чат (терминал, файл, браузер). */
 export function sessionOfTab(tabId: string | null, chats: Record<string, string> = {}): string | null {
   return (tabId && chats[tabId]) || (tabId && /^structured-agent-session-([0-9a-f-]{36})$/.exec(tabId)?.[1]) || null
+}
+
+/**
+ * Вкладки чата точно нет: список вкладок его пространства прочитан, а чата нет ни в одном
+ * пространстве. Если списка нет или в профиле не нашлось ни одного чата (Orca сменила формат) — false.
+ */
+export function tabIsGone(state: TabsState, sessionId: string, worktreeId: string | null): boolean {
+  if (!worktreeId || !state.listed.includes(worktreeId)) return false
+  const open = Object.entries(state.chats)
+  return open.length > 0 && !open.some(([tab, session]) => session === sessionId || sessionOfTab(tab) === sessionId)
 }
 
 /** Папка активного профиля Orca. */
