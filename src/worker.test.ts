@@ -170,23 +170,66 @@ test('открывает рабочее пространство сессии и
   await worker.deactivate()
 })
 
-test('без базы Orca показывает предупреждение и агентов из host API', async () => {
+test('без базы Orca: короткое предупреждение без путей и SQL, подробности в журнале, агенты из host API', async () => {
   main.setDeps({
     now: () => 1,
+    sleep: async () => {},
     readSessions: async () => {
-      throw new Error('файл занят')
+      throw new Error('agent-session-domain.db: unable to open database file (встроенный модуль: select …)')
     },
     logs: { read: () => info({ model: null, cache: 'unknown', ttlMs: null, note: 'файл лога не найден' }) }
   })
   const worker = await mountWorker(main, { host: host() })
   const snapshot = await worker.request('sessions.list')
-  assert.deepEqual(snapshot.warnings, [
-    'База сессий Orca недоступна, модели чатов неизвестны: файл занят'
-  ])
+  assert.deepEqual(snapshot.warnings, [main.DB_DOWN])
+  assert.ok(!/select|\.db|\//.test(main.DB_DOWN))
   assert.deepEqual(
     snapshot.rows.map((row) => [row.title, row.model]),
     [['codex в терминале', null]]
   )
+  assert.equal(worker.logs.filter((line) => line.includes('unable to open database file')).length, 1)
+  await worker.deactivate()
+})
+
+test('разовый сбой базы Orca: повтор, потом прежний список; панель сама приходит в норму', async () => {
+  let clock = 100_000
+  let fails = 0
+  main.setDeps({
+    now: () => clock,
+    sleep: async () => {},
+    readSessions: async () => {
+      if (fails > 0) {
+        fails--
+        throw new Error('unable to open database file')
+      }
+      return [chat]
+    },
+    readServiceChats: () => new Set(),
+    logs: { read: () => info() },
+    tabs: { read: async () => profile(SITE, {}) }
+  })
+  const worker = await mountWorker(main, { host: host() })
+  const list = async () => {
+    clock += 11_000
+    const snapshot = await worker.request('sessions.list')
+    return [snapshot.warnings, snapshot.rows.find((row) => row.id === chat.sessionId)?.model ?? null]
+  }
+  assert.deepEqual(await list(), [[], 'claude-opus-5-5'])
+  // Две неудачи подряд: третья попытка того же снимка удалась.
+  fails = 2
+  assert.deepEqual(await list(), [[], 'claude-opus-5-5'])
+  // База не читается совсем: панель показывает прежний список без предупреждения…
+  fails = Infinity
+  assert.deepEqual(await list(), [[], 'claude-opus-5-5'])
+  assert.deepEqual(await list(), [[], 'claude-opus-5-5'])
+  // …но не дольше пяти минут.
+  clock += main.KEEP_CHATS
+  assert.deepEqual(await list(), [[main.DB_DOWN], null])
+  fails = 0
+  assert.deepEqual(await list(), [[], 'claude-opus-5-5'])
+  const logged = worker.logs.filter((line) => /база сессий Orca/.test(line))
+  assert.equal(logged.length, 2)
+  assert.match(logged[1], /снова читается/)
   await worker.deactivate()
 })
 

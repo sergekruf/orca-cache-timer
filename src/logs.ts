@@ -213,6 +213,9 @@ export function infoFromLines(agent: string, lines: readonly string[]): CacheInf
   return unknown('логи этого агента не поддерживаются')
 }
 
+/** Агенты, чьи логи плагин умеет читать. */
+const SUPPORTED = new Set(['claude', 'codex', 'dsh'])
+
 export const unknownInfo = unknown
 
 // ---------- файлы ----------
@@ -315,6 +318,7 @@ export class LogReader {
   /** Данные кэша для сессии агента `agent` с родным id `nativeId`. */
   read(agent: string, nativeId: string, home?: string | null, now = Date.now()): CacheInfo {
     try {
+      if (!SUPPORTED.has(agent)) return unknown('логи этого агента не поддерживаются')
       const file = this.locate(agent, nativeId, home ?? null, now)
       if (!file) return unknown('файл лога не найден')
       const stat = fs.statSync(file)

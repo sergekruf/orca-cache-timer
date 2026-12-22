@@ -171,6 +171,8 @@ test('находит логи по id сессии и читает zstd из н�
     assert.equal(reader.read('claude', 'no-such-session').note, 'файл лога не найден')
     assert.equal(reader.read('claude', '../../etc/passwd').note, 'файл лога не найден')
     assert.equal(reader.read('gemini', claudeId).cache, 'unknown')
+    // Логи агентов, которых плагин не читает, не ищутся: «файл лога не найден» сбивал бы с толку.
+    assert.equal(reader.read('antigravity', claudeId).note, 'логи этого агента не поддерживаются')
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }

@@ -157,6 +157,12 @@ export function staleMarks(
   }
   return stale
 }
+/** Сколько раз читать базу Orca за один снимок и пауза между попытками. */
+const DB_ATTEMPTS = 3
+const DB_RETRY_PAUSE = 400
+/** Сколько показывать прежний список чатов, если база Orca вдруг перестала читаться. */
+export const KEEP_CHATS = 5 * 60_000
+export const DB_DOWN = 'База сессий Orca сейчас не читается, поэтому у чатов нет моделей и таймеров. Панель повторит сама.'
 /** Сколько ждать, пока Orca применит отметку, прежде чем верить её «прочитано». */
 const MARK_GRACE = 2000
 /**
@@ -357,6 +363,36 @@ export default function activate(orca: OrcaWorkerApi): void {
     return tabIsGone(open, chat.sessionId, chat.workspaceId)
   }
 
+  /** Последний удачно прочитанный список чатов: им панель живёт, пока база Orca не читается. */
+  let lastChats: { at: number; chats: OrcaSession[] } | null = null
+  /** Чем кончилось прошлое чтение базы: ошибка пишется в журнал плагина один раз, а не каждые 10 секунд. */
+  let dbFailure: string | null = null
+
+  /**
+   * Чаты из базы Orca. Сбой бывает разовым (база занята, пока Orca её открывает), поэтому сначала
+   * повтор, потом прежний список. Подробности — только в журнал плагина: в панели ни путей, ни SQL.
+   */
+  async function loadChats(warnings: string[]): Promise<OrcaSession[]> {
+    let failure = ''
+    for (let attempt = 0; attempt < DB_ATTEMPTS; attempt++) {
+      if (attempt > 0) await sleep(DB_RETRY_PAUSE)
+      try {
+        const chats = await readSessions()
+        if (dbFailure !== null) orca.log('база сессий Orca снова читается')
+        dbFailure = null
+        lastChats = { at: now(), chats }
+        return chats
+      } catch (error) {
+        failure = message(error)
+      }
+    }
+    if (failure !== dbFailure) orca.log(`база сессий Orca не прочитана: ${failure}`)
+    dbFailure = failure
+    if (lastChats && now() - lastChats.at < KEEP_CHATS) return lastChats.chats
+    warnings.push(DB_DOWN)
+    return []
+  }
+
   async function build(): Promise<SessionsSnapshot> {
     const warnings: string[] = []
     const startedAt = now()
@@ -368,12 +404,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       await sweepHost()
     }
 
-    let chats: OrcaSession[] = []
-    try {
-      chats = await readSessions()
-    } catch (error) {
-      warnings.push(`База сессий Orca недоступна, модели чатов неизвестны: ${message(error)}`)
-    }
+    const chats = await loadChats(warnings)
 
     const service = serviceChats()
     // Профиль не прочитан — вкладки не проверить, показываем все чаты.

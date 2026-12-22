@@ -177,9 +177,18 @@ export function readServiceChats(file = path.join(path.dirname(defaultOrcaDbPath
 
 /** Запрос к базе SQLite только на чтение: встроенным модулем Node, а без него — через sqlite3. */
 export async function querySqlite(file: string, sql: string): Promise<Row[]> {
+  let builtin: unknown
   try {
     return await queryBuiltin(file, sql)
-  } catch {
+  } catch (error) {
+    builtin = error
+  }
+  try {
     return await queryCli(file, sql)
+  } catch (error) {
+    // В сообщении sqlite3 есть весь текст запроса: оставляем суть, обе причины — для журнала плагина.
+    const reason = (value: unknown): string =>
+      (value instanceof Error ? value.message : String(value)).split('\n').map((line) => line.trim()).filter(Boolean).pop() ?? 'ошибка'
+    throw new Error(`${path.basename(file)}: ${reason(error)} (встроенный модуль: ${reason(builtin)})`)
   }
 }
